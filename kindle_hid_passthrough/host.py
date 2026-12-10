@@ -23,6 +23,7 @@ from bumble.hci import (
     HCI_Write_Scan_Enable_Command,
 )
 
+from beacon import Beacon
 from ble import BLEMixin
 from bt_setup import ensure_uhid
 from classic import ClassicMixin
@@ -270,6 +271,7 @@ class HIDHost(ClassicMixin, BLEMixin):
         self.media_remote = (MediaRemote(self._notify_sessions_changed)
                              if config.media_remote_enabled else None)
         self._discoverable_task = None
+        self.beacon = None
 
         # Set by the daemon: called with True when the first pointer device
         # gets its UHID device, False when the last goes away (drives the cursor).
@@ -447,6 +449,7 @@ class HIDHost(ClassicMixin, BLEMixin):
             self.transport_spec, configure=configure)
         self.device.l2cap_channel_manager.on_l2cap_connection_parameter_update_request = \
             self._on_l2cap_conn_param_request
+        self.beacon = Beacon(self.device, self._track_task)
 
         if self.device.address_resolution_offload:
             await self._set_device_privacy_modes()
@@ -853,6 +856,18 @@ class HIDHost(ClassicMixin, BLEMixin):
                     log.info("[Media] Discoverable window closed")
                 except Exception:
                     pass
+
+    # ==================== BEACON ====================
+
+    async def advertise_beacon(self, data: bytes, seconds: float, interval_ms: int) -> bool:
+        if not self.device or not self.beacon:
+            return False
+        await self.beacon.advertise(data, seconds, interval_ms)
+        return True
+
+    async def stop_beacon(self):
+        if self.beacon:
+            await self.beacon.stop()
 
     # ==================== PAIRING ====================
 

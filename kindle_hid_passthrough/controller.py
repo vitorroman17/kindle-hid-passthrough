@@ -260,6 +260,35 @@ class DaemonController:
             logger.error(f"Discoverable failed: {errstr(e)}")
             return False
 
+    def request_beacon(self, data: bytes, seconds: float, interval_ms: int) -> bool:
+        """From HTTP thread: advertise caller data (see beacon.py)."""
+        future = asyncio.run_coroutine_threadsafe(
+            self._do_beacon(data, seconds, interval_ms), self.loop)
+        try:
+            return future.result(timeout=5)
+        except ValueError:
+            raise
+        except Exception as e:
+            logger.error(f"Beacon failed: {errstr(e)}")
+            return False
+
+    async def _do_beacon(self, data: bytes, seconds: float, interval_ms: int) -> bool:
+        host = self.daemon.host
+        if host is None or self.daemon._suspended:
+            return False
+        return await host.advertise_beacon(data, seconds, interval_ms)
+
+    def request_beacon_stop(self):
+        """From HTTP thread: stop the beacon, if any."""
+        host = self.daemon.host
+        if host is None:
+            return
+        future = asyncio.run_coroutine_threadsafe(host.stop_beacon(), self.loop)
+        try:
+            future.result(timeout=5)
+        except Exception as e:
+            logger.error(f"Beacon stop failed: {errstr(e)}")
+
     async def _do_discoverable(self, duration: float) -> bool:
         host = self.daemon.host
         if host is None or self.daemon._suspended:

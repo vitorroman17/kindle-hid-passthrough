@@ -114,6 +114,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._handle_lights(param('addr'), param('on'))
             case '/discoverable':
                 self._handle_discoverable(param('duration'))
+            case '/beacon':
+                self._handle_beacon(param('data'), param('seconds'), param('interval'))
+            case '/beacon/stop':
+                self._controller.request_beacon_stop()
+                self._send_json({"ok": True})
             case '/logs':
                 self._handle_logs(param('lines'))
             case '/media/toggle':
@@ -286,6 +291,21 @@ class RequestHandler(BaseHTTPRequestHandler):
         else:
             self._send_json({"ok": False,
                              "error": "Media remote off or Bluetooth stopped"})
+
+    def _handle_beacon(self, data_hex, seconds_str, interval_str):
+        """Advertise caller-built BLE data (hex, up to 31 bytes), non-connectable."""
+        try:
+            data = bytes.fromhex(data_hex or '')
+            seconds = float(seconds_str) if seconds_str else 30.0
+            interval = int(interval_str) if interval_str else 1000
+            ok = self._controller.request_beacon(data, seconds, interval)
+        except ValueError as e:
+            self._send_json({"ok": False, "error": str(e) or "invalid parameters"})
+            return
+        if ok:
+            self._send_json({"ok": True})
+        else:
+            self._send_json({"ok": False, "error": "Bluetooth stopped"})
 
     def _handle_lights(self, address, on):
         """Toggle a controller's lights, remembered across reconnects."""
