@@ -434,7 +434,7 @@ class HIDHost(ClassicMixin, BLEMixin):
         def configure(device):
             device.classic_enabled = (bool(self.classic_devices)
                                       or bool(self.media_remote))
-            device.le_enabled = True
+            device.le_enabled = bool(self.ble_devices) or config.sync_ble_enabled
             device.discoverable = False
             if pairing:
                 # No inbound links while pairing; run mode re-enables page scan.
@@ -878,6 +878,11 @@ class HIDHost(ClassicMixin, BLEMixin):
     ) -> dict:
         if not self.device:
             return {'ok': False, 'error': 'Bluetooth stopped'}
+        if not getattr(self.device, 'le_enabled', False):
+            return {
+                'ok': False,
+                'error': 'LE disabled (set [sync_ble] enabled=true or KINDLE_HID_SYNC_BLE=1)',
+            }
         import sync_ble
         beacon_was_active = bool(self.beacon and self.beacon.active)
         if beacon_was_active:

@@ -4,6 +4,7 @@ import os
 import struct
 import sys
 import types
+import tempfile
 from pathlib import Path
 from unittest import mock
 
@@ -63,6 +64,7 @@ def _ensure_bumble_stubs():
 _ensure_bumble_stubs()
 
 import bt_mtk
+import config as daemon_config
 import sync_ble
 
 TEST_KEY = bytes.fromhex('00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff')
@@ -97,20 +99,91 @@ def test_hello_roundtrip_and_rejections():
     assert parsed['nonce'] == nonce
     assert parsed['flags'] == 0x01
     assert parsed['timestamp'] == 1700000000
+    assert parsed['clock_diff_s'] == -10
 
     # Replay must fail
     with pytest.raises(ValueError, match='replay'):
         sync_ble.parse_hello(raw, TEST_KEY, seen_nonces=seen, now=1700000010)
 
-    # Out of window must fail
-    with pytest.raises(ValueError, match='window'):
-        sync_ble.parse_hello(raw, TEST_KEY, seen_nonces=set(), now=1700001000)
+    # Large clock drift (> 10 min) MUST be accepted and diff reported
+    drifted = sync_ble.parse_hello(raw, TEST_KEY, seen_nonces=set(), now=1700000000 - 7200)
+    assert drifted['clock_diff_s'] == 7200
 
     # Bad MAC must fail
     tampered = bytearray(raw)
     tampered[-1] ^= 0xFF
     with pytest.raises(ValueError, match='HMAC'):
         sync_ble.parse_hello(bytes(tampered), TEST_KEY, seen_nonces=set(), now=1700000010)
+
+
+def test_next_sync_counter_monotonic_and_persisted():
+    with tempfile.TemporaryDirectory() as td:
+        cf = os.path.join(td, 'ble_sync_counter')
+        assert sync_ble.next_sync_counter(cf) == 1
+        assert sync_ble.next_sync_counter(cf) == 2
+        assert sync_ble.next_sync_counter(cf) == 3
+        with open(cf, 'r', encoding='utf-8') as f:
+            assert f.read().strip() == '3'
+
+
+def test_acquire_and_release_achar_pause():
+    with tempfile.TemporaryDirectory() as td:
+        pausa = os.path.join(td, 'achar_pausa')
+        achar_sh = os.path.join(td, 'achar.sh')
+        with open(achar_sh, 'w', encoding='utf-8') as f:
+            f.write('#!/bin/sh\n')
+
+        # (i) creates pausa, waits until vazio == 0, removes on release
+        checks = iter([1, 0])
+        def fake_run(_cmd, **_kw):
+            assert os.path.exists(pausa)
+            return types.SimpleNamespace(returncode=next(checks))
+
+        with mock.patch.object(sync_ble.subprocess, 'run', side_effect=fake_run), \
+                mock.patch.object(sync_ble.time, 'sleep'):
+            acquired, created = sync_ble.acquire_achar_pause(pausa, achar_sh, wait_s=3.0)
+        assert acquired is True and created is True
+        assert os.path.exists(pausa)
+        sync_ble.release_achar_pause(created, pausa)
+        assert not os.path.exists(pausa)
+
+        # (ii) radio stays busy -> returns False, cleans up pausa
+        def always_busy(_cmd, **_kw):
+            return types.SimpleNamespace(returncode=2)
+
+        with mock.patch.object(sync_ble.subprocess, 'run', side_effect=always_busy), \
+                mock.patch.object(sync_ble.time, 'sleep'):
+            acquired, created = sync_ble.acquire_achar_pause(pausa, achar_sh, wait_s=0.0)
+        assert acquired is False and created is False
+        assert not os.path.exists(pausa)
+
+        # (iii) pre-existing pausa is NOT removed on release
+        with open(pausa, 'w', encoding='utf-8'):
+            pass
+        def free_now(_cmd, **_kw):
+            return types.SimpleNamespace(returncode=0)
+
+        with mock.patch.object(sync_ble.subprocess, 'run', side_effect=free_now):
+            acquired, created = sync_ble.acquire_achar_pause(pausa, achar_sh, wait_s=1.0)
+        assert acquired is True and created is False
+        sync_ble.release_achar_pause(created, pausa)
+        assert os.path.exists(pausa)
+
+
+def test_config_sync_ble_enabled_flag():
+    with tempfile.TemporaryDirectory() as td:
+        cfg = daemon_config.Config()
+        try:
+            with mock.patch.dict(os.environ, {'KINDLE_HID_BASE': td}, clear=False):
+                os.environ.pop('KINDLE_HID_SYNC_BLE', None)
+                cfg._load()
+                assert cfg.sync_ble_enabled is False
+
+            with mock.patch.dict(os.environ, {'KINDLE_HID_BASE': td, 'KINDLE_HID_SYNC_BLE': '1'}, clear=False):
+                cfg._load()
+                assert cfg.sync_ble_enabled is True
+        finally:
+            cfg._load()
 
 
 def test_frame_100kb_roundtrip_and_tamper():

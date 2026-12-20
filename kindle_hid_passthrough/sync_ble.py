@@ -59,7 +59,6 @@ ALL_CHANNELS = 0x07
 
 HELLO_MAGIC = b'VRSY'
 HELLO_LEN = 32
-TIME_WINDOW_S = 600
 FRAME_TYPE_TEST = 0x01
 FRAME_HEADER_LEN = 5
 FRAME_MAC_LEN = 16
@@ -67,7 +66,88 @@ ACK_BYTE = b'\x06'
 
 DEFAULT_KEY_PATH = '/mnt/us/koreader/plugins/achar.koplugin/chave.hex'
 DEFAULT_KEYS_FILE = '/mnt/us/koreader/settings/caixa-postal/ble_sync_keys.json'
+DEFAULT_COUNTER_FILE = '/mnt/us/koreader/settings/caixa-postal/ble_sync_counter'
+ACHAR_PAUSA_PATH = '/tmp/achar_pausa'
+ACHAR_SH_PATH = '/mnt/us/koreader/plugins/achar.koplugin/achar.sh'
 MAX_FRAME_BYTES = 16 * 1024 * 1024
+
+
+def next_sync_counter(counter_file: str = DEFAULT_COUNTER_FILE) -> int:
+    """Return a monotonically increasing 32-bit unsigned counter persisted on disk."""
+    current = 0
+    try:
+        with open(counter_file, 'r', encoding='utf-8') as f:
+            raw = f.read().strip()
+            if raw:
+                current = max(0, int(raw))
+    except (OSError, ValueError):
+        current = 0
+    nxt = (current + 1) & 0xFFFFFFFF
+    if nxt == 0:
+        nxt = 1
+    parent = os.path.dirname(counter_file)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = f'{counter_file}.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(f'{nxt}\n')
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, counter_file)
+    return nxt
+
+
+def acquire_achar_pause(
+    pausa_path: str = ACHAR_PAUSA_PATH,
+    achar_sh: str = ACHAR_SH_PATH,
+    wait_s: float = 6.0,
+    device_path: str = '/dev/stpbt',
+) -> tuple[bool, bool]:
+    """Pause achar.sh cooperatively via /tmp/achar_pausa and wait until radio is free.
+
+    Returns (acquired, created_pausa). Never sends signals to achar.sh.
+    """
+    created_pausa = False
+    if not os.path.exists(pausa_path):
+        try:
+            with open(pausa_path, 'w', encoding='utf-8'):
+                pass
+            created_pausa = True
+        except OSError as e:
+            log.warning(f'[SyncBLE] Could not create {pausa_path}: {e}')
+            return False, False
+
+    deadline = time.monotonic() + wait_s
+    while True:
+        if os.path.exists(achar_sh):
+            try:
+                r = subprocess.run(['sh', achar_sh, 'vazio'], capture_output=True, timeout=3)
+                is_free = (r.returncode == 0)
+            except (OSError, subprocess.TimeoutExpired):
+                is_free = False
+        else:
+            import bt_mtk
+            is_free = not bt_mtk._find_holders(device_path)
+
+        if is_free:
+            return True, created_pausa
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.5)
+
+    release_achar_pause(created_pausa, pausa_path=pausa_path)
+    return False, False
+
+
+def release_achar_pause(created_pausa: bool, pausa_path: str = ACHAR_PAUSA_PATH) -> None:
+    if not created_pausa:
+        return
+    try:
+        os.unlink(pausa_path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        log.warning(f'[SyncBLE] Could not remove {pausa_path}: {e}')
 
 
 def load_key(path: str) -> bytes:
@@ -125,7 +205,7 @@ def parse_hello(
     seen_nonces: Optional[set] = None,
     now: Optional[float] = None,
 ) -> dict:
-    """Validate 32-byte HELLO message; raises ValueError on failure."""
+    """Validate 32-byte HELLO message (HMAC + nonce anti-replay, no clock cutoff)."""
     if len(data) != HELLO_LEN:
         raise ValueError(f'invalid HELLO length: {len(data)}')
     body, recv_mac = data[:18], data[18:]
@@ -140,13 +220,18 @@ def parse_hello(
     nonce = body[6:14]
     ts = struct.unpack('>I', body[14:18])[0]
     ref_now = time.time() if now is None else now
-    if abs(ref_now - ts) > TIME_WINDOW_S:
-        raise ValueError(f'HELLO timestamp out of window: {ts} vs {int(ref_now)}')
+    clock_diff_s = ts - int(ref_now)
     if seen_nonces is not None:
         if nonce in seen_nonces:
             raise ValueError('HELLO nonce replay detected')
         seen_nonces.add(nonce)
-    return {'version': body[4], 'flags': flags, 'nonce': nonce, 'timestamp': ts}
+    return {
+        'version': body[4],
+        'flags': flags,
+        'nonce': nonce,
+        'timestamp': ts,
+        'clock_diff_s': clock_diff_s,
+    }
 
 
 def encode_frame(key: bytes, peer_nonce: bytes, frame_type: int, payload: bytes) -> bytes:
@@ -292,6 +377,9 @@ async def _handle_sync_session(
     peer_hello_raw = await reader.read_exact(HELLO_LEN, timeout=10.0)
     peer_hello = parse_hello(peer_hello_raw, key, seen_nonces=seen_nonces)
     peer_nonce = peer_hello['nonce']
+    stats['peer_timestamp'] = peer_hello['timestamp']
+    stats['local_timestamp'] = int(time.time())
+    stats['clock_diff_s'] = peer_hello['clock_diff_s']
     await _write_chunked(channel, build_hello(key, flags, my_nonce))
     t_hs1 = time.monotonic()
     stats['handshake_ms'] = round((t_hs1 - t_hs0) * 1000, 1)
@@ -342,13 +430,15 @@ async def run_on_device(
     psm: int = DEFAULT_PSM,
     stop_event: Optional[asyncio.Event] = None,
     process_start_t: Optional[float] = None,
+    counter_file: str = DEFAULT_COUNTER_FILE,
 ) -> dict:
     """Advertise sync beacon, accept one L2CAP CoC session, exchange test_kb each way."""
     if mode not in ('secure', 'insecure'):
         raise ValueError(f'invalid sync mode: {mode}')
     key = load_key(key_path)
     flags = FLAG_SECURE if mode == 'secure' else FLAG_INSECURE
-    ad_data = build_sync_adv_data(key, psm=psm, flags=flags)
+    adv_counter = next_sync_counter(counter_file)
+    ad_data = build_sync_adv_data(key, psm=psm, flags=flags, counter=adv_counter)
     seen_nonces: set = set()
 
     stats = {
@@ -356,9 +446,14 @@ async def run_on_device(
         'mode': mode,
         'psm': psm,
         'test_kb': int(test_kb),
+        'adv_counter': adv_counter,
+        'adv_start_epoch_ms': None,
         'aborted_by_suspend': False,
         'encrypted': None,
         'peer_address': None,
+        'peer_timestamp': None,
+        'local_timestamp': None,
+        'clock_diff_s': None,
         'cold_start_ms': None,
         'connect_ms': None,
         'l2cap_open_ms': None,
@@ -445,6 +540,7 @@ async def run_on_device(
         )
         advertising = True
         t_adv_start = time.monotonic()
+        stats['adv_start_epoch_ms'] = int(time.time() * 1000)
         if process_start_t is not None:
             stats['cold_start_ms'] = round((t_adv_start - process_start_t) * 1000, 1)
         log.info(
@@ -554,12 +650,13 @@ async def run_sync_once(
     timeout: float = 20.0,
     key_path: str = DEFAULT_KEY_PATH,
     keys_file: str = DEFAULT_KEYS_FILE,
+    counter_file: str = DEFAULT_COUNTER_FILE,
     test_kb: int = 100,
     psm: int = DEFAULT_PSM,
     stats_json_path: Optional[str] = None,
     process_start_t: Optional[float] = None,
 ) -> int:
-    """Standalone one-shot mode: open /dev/stpbt, run one sync window, release radio."""
+    """Standalone one-shot mode: cooperatively pause achar.sh, open /dev/stpbt, run one sync window, release radio."""
     if process_start_t is None:
         process_start_t = time.monotonic()
 
@@ -577,33 +674,41 @@ async def run_sync_once(
 
     stop_watcher = _start_suspend_watcher(loop, stop_event)
     transport = None
-    stats = {'ok': False, 'error': 'init_failed', 'mode': mode}
+    created_pausa = False
+    stats = {'ok': False, 'error': 'init_failed', 'mode': mode, 'timestamp': int(time.time())}
     try:
-        os.makedirs(os.path.dirname(keys_file), exist_ok=True)
-        keystore = JsonKeyStore(namespace=None, filename=keys_file)
+        acquired, created_pausa = acquire_achar_pause()
+        if not acquired:
+            stats['error'] = 'radio_busy'
+            stats.update(read_memory_kb())
+            log.warning('[SyncBLE] Radio busy after cooperative pause; aborting without signaling holders')
+        else:
+            os.makedirs(os.path.dirname(keys_file), exist_ok=True)
+            keystore = JsonKeyStore(namespace=None, filename=keys_file)
 
-        def configure(device):
-            device.classic_enabled = False
-            device.le_enabled = True
-            device.discoverable = False
-            device.connectable = True
-            device.keystore = keystore
-            device.pairing_config_factory = create_sync_pairing_config
+            def configure(device):
+                device.classic_enabled = False
+                device.le_enabled = True
+                device.discoverable = False
+                device.connectable = True
+                device.keystore = keystore
+                device.pairing_config_factory = create_sync_pairing_config
 
-        prepare_bt()
-        transport, device = await create_bumble_device(
-            config.transport, configure=configure
-        )
-        stats = await run_on_device(
-            device,
-            key_path=key_path,
-            mode=mode,
-            timeout=timeout,
-            test_kb=test_kb,
-            psm=psm,
-            stop_event=stop_event,
-            process_start_t=process_start_t,
-        )
+            prepare_bt()
+            transport, device = await create_bumble_device(
+                config.transport, configure=configure
+            )
+            stats = await run_on_device(
+                device,
+                key_path=key_path,
+                mode=mode,
+                timeout=timeout,
+                test_kb=test_kb,
+                psm=psm,
+                stop_event=stop_event,
+                process_start_t=process_start_t,
+                counter_file=counter_file,
+            )
     except Exception as e:
         stats['error'] = errstr(e)
         stats.update(read_memory_kb())
@@ -616,6 +721,7 @@ async def run_sync_once(
             except Exception as e:
                 log.warning(f'[SyncBLE] Transport close error: {errstr(e)}')
             chip().on_transport_close()
+        release_achar_pause(created_pausa)
 
     payload = json.dumps(stats, sort_keys=True)
     if stats_json_path:

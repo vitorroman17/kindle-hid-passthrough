@@ -211,6 +211,9 @@ def main():
     parser.add_argument('--sync-keys-file', type=str,
                         default='/mnt/us/koreader/settings/caixa-postal/ble_sync_keys.json',
                         help='Path to dedicated BLE sync JsonKeyStore')
+    parser.add_argument('--sync-counter-file', type=str,
+                        default='/mnt/us/koreader/settings/caixa-postal/ble_sync_counter',
+                        help='Path to persistent monotonic BLE sync counter')
     parser.add_argument('--sync-test-kb', type=int, default=100,
                         help='Payload size in KB for Phase 1 bidirectional test')
     parser.add_argument('--sync-stats-json', type=str, default=None,
@@ -254,6 +257,7 @@ def main():
             timeout=args.sync_timeout,
             key_path=args.sync_key,
             keys_file=args.sync_keys_file,
+            counter_file=args.sync_counter_file,
             test_kb=args.sync_test_kb,
             stats_json_path=args.sync_stats_json,
             process_start_t=_PROCESS_START_T,

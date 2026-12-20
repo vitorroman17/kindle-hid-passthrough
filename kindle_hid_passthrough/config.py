@@ -176,6 +176,10 @@ class Config:
         self.protocol = self._parse_protocol(protocol_str)
 
         self.media_remote_enabled = self._getboolean('media_remote', 'enabled', True)
+        self.sync_ble_enabled = (
+            os.environ.get('KINDLE_HID_SYNC_BLE', '').lower() in ('1', 'true', 'yes')
+            or self._getboolean('sync_ble', 'enabled', False)
+        )
 
     def audio_enabled(self) -> bool:
         """Whether the user asked for the Bluetooth audio bypass.
