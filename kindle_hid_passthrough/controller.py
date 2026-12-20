@@ -289,6 +289,24 @@ class DaemonController:
         except Exception as e:
             logger.error(f"Beacon stop failed: {errstr(e)}")
 
+    def request_sync_once(self, mode='insecure', timeout=20.0, test_kb=100, key_path=None) -> dict:
+        """From HTTP thread: run one BLE L2CAP CoC sync window on the live host."""
+        future = asyncio.run_coroutine_threadsafe(
+            self._do_sync_once(mode, timeout, test_kb, key_path), self.loop)
+        try:
+            return future.result(timeout=float(timeout) + 25.0)
+        except Exception as e:
+            logger.error(f"Sync once failed: {errstr(e)}")
+            return {"ok": False, "error": errstr(e)}
+
+    async def _do_sync_once(self, mode, timeout, test_kb, key_path):
+        host = self.daemon.host
+        if host is None or self.daemon._suspended:
+            return {"ok": False, "error": "Bluetooth stopped"}
+        return await host.run_sync_window(
+            mode=mode, timeout=timeout, test_kb=test_kb, key_path=key_path
+        )
+
     async def _do_discoverable(self, duration: float) -> bool:
         host = self.daemon.host
         if host is None or self.daemon._suspended:

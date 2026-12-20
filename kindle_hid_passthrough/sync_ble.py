@@ -1,0 +1,629 @@
+#!/usr/bin/env python3
+"""BLE L2CAP CoC sync channel (Phase 1 proof) over Bumble.
+
+Inverse direction approved for Kindle <-> S24:
+  - Kindle advertises legacy connectable ADV_IND carrying manufacturer data
+    (company 0xFFFF):
+        56 52 | ver 01 | tipo 20 | counter(4B BE) | HMAC[0:8] | psm(2B BE) | flags(1B)
+    where HMAC = HMAC-SHA256(key, ver|tipo|counter|psm|flags)[:8].
+  - Kindle serves an L2CAP LE credit-based channel (CoC) on the advertised PSM
+    (default 0x0080).
+  - S24 wakes via its existing hardware PendingIntent ScanFilter, starts a short
+    connectedDevice foreground service, connects via createL2capChannel(psm)
+    (mode 'secure', flag 0x00) or createInsecureL2capChannel(psm) (mode
+    'insecure', flag 0x01), exchanges an authenticated HELLO + 100 KB each way,
+    sends ACK 0x06, and disconnects.
+
+Standalone mode (--sync-once) opens /dev/stpbt only for the window, aborts
+immediately on powerd readyToSuspend, and releases the radio on exit.
+"""
+
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import signal
+import struct
+import subprocess
+import threading
+import time
+from typing import Optional
+
+from bumble.hci import (
+    Address,
+    HCI_LE_Set_Advertising_Data_Command,
+    HCI_LE_Set_Advertising_Enable_Command,
+    HCI_LE_Set_Advertising_Parameters_Command,
+)
+from bumble.keys import JsonKeyStore
+from bumble.l2cap import LeCreditBasedChannelSpec
+from bumble.pairing import PairingConfig, PairingDelegate
+
+from bt_setup import chip, prepare_bt
+from config import config
+from logging_utils import errstr, log
+from transport import create_bumble_device
+
+COMPANY_ID = 0xFFFF
+MAGIC_MFG = b'\x56\x52'
+PROTO_VERSION = 0x01
+TYPE_SYNC = 0x20
+DEFAULT_PSM = 0x0080
+FLAG_SECURE = 0x00
+FLAG_INSECURE = 0x01
+
+ADV_IND = 0x00
+OWN_ADDRESS_PUBLIC = 0x00
+ALL_CHANNELS = 0x07
+
+HELLO_MAGIC = b'VRSY'
+HELLO_LEN = 32
+TIME_WINDOW_S = 600
+FRAME_TYPE_TEST = 0x01
+FRAME_HEADER_LEN = 5
+FRAME_MAC_LEN = 16
+ACK_BYTE = b'\x06'
+
+DEFAULT_KEY_PATH = '/mnt/us/koreader/plugins/achar.koplugin/chave.hex'
+DEFAULT_KEYS_FILE = '/mnt/us/koreader/settings/caixa-postal/ble_sync_keys.json'
+MAX_FRAME_BYTES = 16 * 1024 * 1024
+
+
+def load_key(path: str) -> bytes:
+    with open(path, 'r', encoding='utf-8') as f:
+        hex_str = f.read().strip()
+    key = bytes.fromhex(hex_str)
+    if not key:
+        raise ValueError(f'Empty key in {path}')
+    return key
+
+
+def build_sync_adv_data(
+    key: bytes,
+    psm: int = DEFAULT_PSM,
+    flags: int = FLAG_INSECURE,
+    counter: Optional[int] = None,
+) -> bytes:
+    """Build legacy AD payload (26 bytes <= 31) with HMAC-signed sync beacon."""
+    if counter is None:
+        counter = int(time.time())
+    cnt_bytes = struct.pack('>I', int(counter) & 0xFFFFFFFF)
+    psm_bytes = struct.pack('>H', int(psm) & 0xFFFF)
+    flags_byte = bytes([int(flags) & 0xFF])
+    signed = bytes([PROTO_VERSION, TYPE_SYNC]) + cnt_bytes + psm_bytes + flags_byte
+    mac = hmac.new(key, signed, hashlib.sha256).digest()[:8]
+    mfg_payload = MAGIC_MFG + bytes([PROTO_VERSION, TYPE_SYNC]) + cnt_bytes + mac + psm_bytes + flags_byte
+    # Flags AD (0x06 = LE General Discoverable | BR/EDR Not Supported) + Mfg AD (0xFF)
+    flags_ad = b'\x02\x01\x06'
+    mfg_ad = bytes([1 + 2 + len(mfg_payload), 0xFF]) + struct.pack('<H', COMPANY_ID) + mfg_payload
+    ad = flags_ad + mfg_ad
+    if len(ad) > 31:
+        raise ValueError(f'AD payload too large: {len(ad)} bytes')
+    return ad
+
+
+def build_hello(
+    key: bytes,
+    flags: int,
+    nonce: bytes,
+    timestamp: Optional[int] = None,
+) -> bytes:
+    """Build 32-byte authenticated HELLO message."""
+    if len(nonce) != 8:
+        raise ValueError('nonce must be 8 bytes')
+    if timestamp is None:
+        timestamp = int(time.time())
+    body = HELLO_MAGIC + bytes([PROTO_VERSION, flags & 0xFF]) + nonce + struct.pack('>I', int(timestamp) & 0xFFFFFFFF)
+    mac = hmac.new(key, body, hashlib.sha256).digest()[:14]
+    return body + mac
+
+
+def parse_hello(
+    data: bytes,
+    key: bytes,
+    seen_nonces: Optional[set] = None,
+    now: Optional[float] = None,
+) -> dict:
+    """Validate 32-byte HELLO message; raises ValueError on failure."""
+    if len(data) != HELLO_LEN:
+        raise ValueError(f'invalid HELLO length: {len(data)}')
+    body, recv_mac = data[:18], data[18:]
+    if body[:4] != HELLO_MAGIC:
+        raise ValueError('invalid HELLO magic')
+    if body[4] != PROTO_VERSION:
+        raise ValueError(f'unsupported HELLO version: {body[4]}')
+    expected_mac = hmac.new(key, body, hashlib.sha256).digest()[:14]
+    if not hmac.compare_digest(recv_mac, expected_mac):
+        raise ValueError('invalid HELLO HMAC')
+    flags = body[5]
+    nonce = body[6:14]
+    ts = struct.unpack('>I', body[14:18])[0]
+    ref_now = time.time() if now is None else now
+    if abs(ref_now - ts) > TIME_WINDOW_S:
+        raise ValueError(f'HELLO timestamp out of window: {ts} vs {int(ref_now)}')
+    if seen_nonces is not None:
+        if nonce in seen_nonces:
+            raise ValueError('HELLO nonce replay detected')
+        seen_nonces.add(nonce)
+    return {'version': body[4], 'flags': flags, 'nonce': nonce, 'timestamp': ts}
+
+
+def encode_frame(key: bytes, peer_nonce: bytes, frame_type: int, payload: bytes) -> bytes:
+    """Encode type(1B) | len(4B BE) | payload | HMAC(16B)."""
+    header = struct.pack('>BI', frame_type & 0xFF, len(payload))
+    h = hmac.new(key, peer_nonce, hashlib.sha256)
+    h.update(header)
+    h.update(payload)
+    return header + payload + h.digest()[:FRAME_MAC_LEN]
+
+
+def verify_frame(key: bytes, my_nonce: bytes, frame_type: int, payload: bytes, recv_mac: bytes) -> None:
+    """Verify frame HMAC; raises ValueError on mismatch."""
+    header = struct.pack('>BI', frame_type & 0xFF, len(payload))
+    h = hmac.new(key, my_nonce, hashlib.sha256)
+    h.update(header)
+    h.update(payload)
+    expected = h.digest()[:FRAME_MAC_LEN]
+    if not hmac.compare_digest(recv_mac, expected):
+        raise ValueError('invalid frame HMAC')
+
+
+def read_memory_kb() -> dict:
+    """Read current VmRSS and peak VmHWM from /proc/self/status."""
+    rss_kb = None
+    peak_rss_kb = None
+    try:
+        with open('/proc/self/status', 'r', encoding='utf-8') as f:
+            for line in f:
+                if line.startswith('VmRSS:'):
+                    rss_kb = int(line.split()[1])
+                elif line.startswith('VmHWM:'):
+                    peak_rss_kb = int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return {'rss_kb': rss_kb, 'peak_rss_kb': peak_rss_kb}
+
+
+class _JustWorksDelegate(PairingDelegate):
+    """Auto-accept Just Works pairing for the dedicated sync keystore."""
+
+    def __init__(self):
+        super().__init__(io_capability=PairingDelegate.NO_OUTPUT_NO_INPUT)
+
+    async def accept(self):
+        return True
+
+    async def compare_numbers(self, number, digits):
+        return True
+
+    async def get_number(self):
+        return 0
+
+    async def display_number(self, number, digits):
+        log.info(f'[SyncBLE] Display PIN: {number:0{digits}}')
+
+
+def create_sync_pairing_config(_conn=None) -> PairingConfig:
+    return PairingConfig(
+        sc=True,
+        mitm=False,
+        bonding=True,
+        delegate=_JustWorksDelegate(),
+    )
+
+
+class _ChannelReader:
+    """Async stream wrapper over Bumble LeCreditBasedChannel SDU callbacks."""
+
+    def __init__(self, channel):
+        self._channel = channel
+        self._buf = bytearray()
+        self._event = asyncio.Event()
+        self._closed = False
+        channel.sink = self._on_sdu
+        channel.on('close', self._on_close)
+
+    def _on_sdu(self, sdu: bytes):
+        if sdu:
+            self._buf.extend(sdu)
+            self._event.set()
+
+    def _on_close(self):
+        self._closed = True
+        self._event.set()
+
+    async def read_exact(self, n: int, timeout: float = 15.0) -> bytes:
+        deadline = time.monotonic() + timeout
+        while len(self._buf) < n:
+            if self._closed:
+                raise ConnectionError(f'channel closed with {len(self._buf)}/{n} bytes')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError(f'timed out reading {n} bytes (got {len(self._buf)})')
+            self._event.clear()
+            if len(self._buf) >= n or self._closed:
+                continue
+            await asyncio.wait_for(self._event.wait(), timeout=remaining)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+
+async def _write_chunked(channel, data: bytes, chunk_size: int = 4096):
+    for offset in range(0, len(data), chunk_size):
+        channel.write(data[offset:offset + chunk_size])
+    await channel.drain()
+
+
+async def _handle_sync_session(
+    channel,
+    key: bytes,
+    mode: str,
+    flags: int,
+    test_kb: int,
+    seen_nonces: set,
+    t_adv_start: float,
+    t_conn: Optional[float],
+    stats: dict,
+):
+    t_chan_open = time.monotonic()
+    conn = channel.connection
+    stats['peer_address'] = str(conn.peer_address)
+    stats['connect_ms'] = round(((t_conn or t_chan_open) - t_adv_start) * 1000, 1)
+    stats['l2cap_open_ms'] = round((t_chan_open - t_adv_start) * 1000, 1)
+    stats['mtu'] = channel.peer_mtu
+    stats['mps'] = channel.peer_mps
+
+    if mode == 'secure':
+        wait_end = time.monotonic() + 8.0
+        while not getattr(conn, 'is_encrypted', False) and time.monotonic() < wait_end:
+            await asyncio.sleep(0.05)
+        if not getattr(conn, 'is_encrypted', False):
+            stats['encrypted'] = False
+            raise PermissionError('secure mode requires encrypted LE link')
+
+    stats['encrypted'] = bool(getattr(conn, 'is_encrypted', False))
+    reader = _ChannelReader(channel)
+
+    # 1. Authenticated HELLO exchange
+    t_hs0 = time.monotonic()
+    my_nonce = os.urandom(8)
+    peer_hello_raw = await reader.read_exact(HELLO_LEN, timeout=10.0)
+    peer_hello = parse_hello(peer_hello_raw, key, seen_nonces=seen_nonces)
+    peer_nonce = peer_hello['nonce']
+    await _write_chunked(channel, build_hello(key, flags, my_nonce))
+    t_hs1 = time.monotonic()
+    stats['handshake_ms'] = round((t_hs1 - t_hs0) * 1000, 1)
+
+    # 2. Receive frame from S24
+    t_rx0 = time.monotonic()
+    header = await reader.read_exact(FRAME_HEADER_LEN, timeout=15.0)
+    frame_type, payload_len = struct.unpack('>BI', header)
+    if payload_len > MAX_FRAME_BYTES:
+        raise ValueError(f'frame too large: {payload_len}')
+    rx_payload = await reader.read_exact(payload_len, timeout=30.0)
+    rx_mac = await reader.read_exact(FRAME_MAC_LEN, timeout=10.0)
+    verify_frame(key, my_nonce, frame_type, rx_payload, rx_mac)
+    t_rx1 = time.monotonic()
+    rx_ms = max((t_rx1 - t_rx0) * 1000, 0.1)
+    stats['rx_bytes'] = payload_len
+    stats['rx_ms'] = round(rx_ms, 1)
+    stats['rx_kbps'] = round((payload_len / 1024.0) / (rx_ms / 1000.0), 2)
+    stats['rx_sha256'] = hashlib.sha256(rx_payload).hexdigest()
+
+    # 3. Send frame back to S24
+    tx_payload = os.urandom(max(0, int(test_kb)) * 1024)
+    tx_frame = encode_frame(key, peer_nonce, FRAME_TYPE_TEST, tx_payload)
+    t_tx0 = time.monotonic()
+    await _write_chunked(channel, tx_frame)
+    t_tx1 = time.monotonic()
+    tx_ms = max((t_tx1 - t_tx0) * 1000, 0.1)
+    stats['tx_bytes'] = len(tx_payload)
+    stats['tx_ms'] = round(tx_ms, 1)
+    stats['tx_kbps'] = round((len(tx_payload) / 1024.0) / (tx_ms / 1000.0), 2)
+    stats['tx_sha256'] = hashlib.sha256(tx_payload).hexdigest()
+
+    # 4. Wait for ACK
+    ack = await reader.read_exact(1, timeout=10.0)
+    if ack != ACK_BYTE:
+        raise ValueError(f'unexpected ACK: {ack.hex()}')
+    t_end = time.monotonic()
+    stats['total_transfer_ms'] = round((t_end - t_hs0) * 1000, 1)
+    stats['ok'] = True
+
+
+async def run_on_device(
+    device,
+    key_path: str = DEFAULT_KEY_PATH,
+    mode: str = 'insecure',
+    timeout: float = 20.0,
+    test_kb: int = 100,
+    psm: int = DEFAULT_PSM,
+    stop_event: Optional[asyncio.Event] = None,
+    process_start_t: Optional[float] = None,
+) -> dict:
+    """Advertise sync beacon, accept one L2CAP CoC session, exchange test_kb each way."""
+    if mode not in ('secure', 'insecure'):
+        raise ValueError(f'invalid sync mode: {mode}')
+    key = load_key(key_path)
+    flags = FLAG_SECURE if mode == 'secure' else FLAG_INSECURE
+    ad_data = build_sync_adv_data(key, psm=psm, flags=flags)
+    seen_nonces: set = set()
+
+    stats = {
+        'ok': False,
+        'mode': mode,
+        'psm': psm,
+        'test_kb': int(test_kb),
+        'aborted_by_suspend': False,
+        'encrypted': None,
+        'peer_address': None,
+        'cold_start_ms': None,
+        'connect_ms': None,
+        'l2cap_open_ms': None,
+        'handshake_ms': None,
+        'rx_bytes': 0,
+        'rx_ms': None,
+        'rx_kbps': None,
+        'rx_sha256': None,
+        'tx_bytes': 0,
+        'tx_ms': None,
+        'tx_kbps': None,
+        'tx_sha256': None,
+        'total_transfer_ms': None,
+        'error': None,
+        'timestamp': int(time.time()),
+    }
+
+    done = asyncio.Event()
+    active_conn = None
+    active_channel = None
+    t_conn = None
+    t_adv_start = time.monotonic()
+
+    def on_le_conn(conn):
+        nonlocal active_conn, t_conn
+        if getattr(conn, 'transport', None) == 1:  # BT_LE_TRANSPORT
+            active_conn = conn
+            t_conn = time.monotonic()
+            log.info(f'[SyncBLE] LE connection from {conn.peer_address}')
+
+    async def session_runner(channel):
+        nonlocal active_channel
+        active_channel = channel
+        try:
+            await _handle_sync_session(
+                channel, key, mode, flags, test_kb, seen_nonces, t_adv_start, t_conn, stats
+            )
+            log.success(
+                f'[SyncBLE] Exchange OK ({mode}): rx={stats["rx_bytes"]}B '
+                f'({stats["rx_kbps"]} KB/s) tx={stats["tx_bytes"]}B '
+                f'({stats["tx_kbps"]} KB/s) encrypted={stats["encrypted"]}'
+            )
+        except asyncio.CancelledError:
+            stats['error'] = 'cancelled'
+            raise
+        except Exception as e:
+            stats['error'] = errstr(e)
+            log.warning(f'[SyncBLE] Session error: {stats["error"]}')
+        finally:
+            try:
+                await asyncio.wait_for(channel.disconnect(), timeout=2.0)
+            except Exception:
+                pass
+            done.set()
+
+    def on_coc_channel(channel):
+        asyncio.create_task(session_runner(channel))
+
+    spec = LeCreditBasedChannelSpec(psm=psm, mtu=4096, mps=247, max_credits=32)
+    server = device.create_l2cap_server(spec=spec, handler=on_coc_channel)
+    device.on('connection', on_le_conn)
+    advertising = False
+    try:
+        await device.host.send_command(
+            HCI_LE_Set_Advertising_Parameters_Command(
+                advertising_interval_min=160,
+                advertising_interval_max=160,
+                advertising_type=ADV_IND,
+                own_address_type=OWN_ADDRESS_PUBLIC,
+                peer_address_type=0,
+                peer_address=Address.ANY,
+                advertising_channel_map=ALL_CHANNELS,
+                advertising_filter_policy=0,
+            ),
+            check_result=True,
+        )
+        await device.host.send_command(
+            HCI_LE_Set_Advertising_Data_Command(advertising_data=ad_data),
+            check_result=True,
+        )
+        await device.host.send_command(
+            HCI_LE_Set_Advertising_Enable_Command(advertising_enable=1),
+            check_result=True,
+        )
+        advertising = True
+        t_adv_start = time.monotonic()
+        if process_start_t is not None:
+            stats['cold_start_ms'] = round((t_adv_start - process_start_t) * 1000, 1)
+        log.info(
+            f'[SyncBLE] Advertising ADV_IND mode={mode} psm=0x{psm:04X} '
+            f'len={len(ad_data)}B timeout={timeout:.1f}s'
+        )
+
+        wait_tasks = [asyncio.create_task(done.wait())]
+        stop_task = None
+        if stop_event is not None:
+            stop_task = asyncio.create_task(stop_event.wait())
+            wait_tasks.append(stop_task)
+
+        try:
+            finished, pending = await asyncio.wait(
+                wait_tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+            for t in pending:
+                t.cancel()
+            if stop_task is not None and stop_task in finished:
+                stats['aborted_by_suspend'] = True
+                stats['error'] = 'aborted_by_suspend'
+                log.warning('[SyncBLE] Aborting window (readyToSuspend/SIGTERM)')
+            elif not finished:
+                stats['error'] = 'timeout'
+                log.warning(f'[SyncBLE] Timed out after {timeout:.1f}s')
+        except asyncio.CancelledError:
+            stats['aborted_by_suspend'] = True
+            stats['error'] = 'cancelled'
+            raise
+    finally:
+        device.remove_listener('connection', on_le_conn)
+        if advertising:
+            try:
+                await asyncio.wait_for(
+                    device.host.send_command(
+                        HCI_LE_Set_Advertising_Enable_Command(advertising_enable=0),
+                        check_result=False,
+                    ),
+                    timeout=2.0,
+                )
+            except Exception as e:
+                log.warning(f'[SyncBLE] Could not disable advertising: {errstr(e)}')
+        try:
+            server.close()
+        except Exception:
+            pass
+        if active_channel is not None:
+            try:
+                await asyncio.wait_for(active_channel.disconnect(), timeout=1.0)
+            except Exception:
+                pass
+        if active_conn is not None and not getattr(active_conn, 'is_disconnected', False):
+            try:
+                await asyncio.wait_for(active_conn.disconnect(), timeout=2.0)
+            except Exception:
+                pass
+        stats.update(read_memory_kb())
+    return stats
+
+
+def _start_suspend_watcher(loop: asyncio.AbstractEventLoop, stop_event: asyncio.Event):
+    """Watch powerd readyToSuspend so /dev/stpbt is never held across sleep."""
+    holder = {'proc': None, 'stopped': False}
+
+    def watch():
+        cmd = [
+            'lipc-wait-event', '-m', '-s', '0',
+            'com.lab126.powerd', 'readyToSuspend',
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+            )
+            holder['proc'] = proc
+        except FileNotFoundError:
+            return
+        for line in proc.stdout:
+            if holder['stopped']:
+                break
+            if 'readyToSuspend' in line:
+                log.warning('[SyncBLE] powerd readyToSuspend received')
+                loop.call_soon_threadsafe(stop_event.set)
+                break
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+    thread = threading.Thread(target=watch, name='sync_suspend_watch', daemon=True)
+    thread.start()
+
+    def stop():
+        holder['stopped'] = True
+        proc = holder.get('proc')
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    return stop
+
+
+async def run_sync_once(
+    mode: str = 'insecure',
+    timeout: float = 20.0,
+    key_path: str = DEFAULT_KEY_PATH,
+    keys_file: str = DEFAULT_KEYS_FILE,
+    test_kb: int = 100,
+    psm: int = DEFAULT_PSM,
+    stats_json_path: Optional[str] = None,
+    process_start_t: Optional[float] = None,
+) -> int:
+    """Standalone one-shot mode: open /dev/stpbt, run one sync window, release radio."""
+    if process_start_t is None:
+        process_start_t = time.monotonic()
+
+    loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
+
+    def on_sig():
+        stop_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, on_sig)
+        except NotImplementedError:
+            pass
+
+    stop_watcher = _start_suspend_watcher(loop, stop_event)
+    transport = None
+    stats = {'ok': False, 'error': 'init_failed', 'mode': mode}
+    try:
+        os.makedirs(os.path.dirname(keys_file), exist_ok=True)
+        keystore = JsonKeyStore(namespace=None, filename=keys_file)
+
+        def configure(device):
+            device.classic_enabled = False
+            device.le_enabled = True
+            device.discoverable = False
+            device.connectable = True
+            device.keystore = keystore
+            device.pairing_config_factory = create_sync_pairing_config
+
+        prepare_bt()
+        transport, device = await create_bumble_device(
+            config.transport, configure=configure
+        )
+        stats = await run_on_device(
+            device,
+            key_path=key_path,
+            mode=mode,
+            timeout=timeout,
+            test_kb=test_kb,
+            psm=psm,
+            stop_event=stop_event,
+            process_start_t=process_start_t,
+        )
+    except Exception as e:
+        stats['error'] = errstr(e)
+        stats.update(read_memory_kb())
+        log.error(f'[SyncBLE] Fatal: {stats["error"]}')
+    finally:
+        stop_watcher()
+        if transport is not None:
+            try:
+                await asyncio.wait_for(transport.close(), timeout=3.0)
+            except Exception as e:
+                log.warning(f'[SyncBLE] Transport close error: {errstr(e)}')
+            chip().on_transport_close()
+
+    payload = json.dumps(stats, sort_keys=True)
+    if stats_json_path:
+        try:
+            os.makedirs(os.path.dirname(stats_json_path) or '.', exist_ok=True)
+            with open(stats_json_path, 'w', encoding='utf-8') as f:
+                f.write(payload + '\n')
+        except OSError as e:
+            log.warning(f'[SyncBLE] Could not write stats JSON: {e}')
+    print(payload, flush=True)
+    return 0 if stats.get('ok') else 1

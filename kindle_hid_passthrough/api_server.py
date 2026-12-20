@@ -119,6 +119,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             case '/beacon/stop':
                 self._controller.request_beacon_stop()
                 self._send_json({"ok": True})
+            case '/sync/once':
+                self._handle_sync_once(param('mode'), param('timeout'), param('test_kb'), param('key'))
             case '/logs':
                 self._handle_logs(param('lines'))
             case '/media/toggle':
@@ -306,6 +308,23 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True})
         else:
             self._send_json({"ok": False, "error": "Bluetooth stopped"})
+
+    def _handle_sync_once(self, mode_str, timeout_str, test_kb_str, key_path):
+        """Run a single BLE L2CAP CoC sync test window on the live host."""
+        mode = mode_str or 'insecure'
+        if mode not in ('insecure', 'secure'):
+            self._send_json({"ok": False, "error": "mode must be insecure or secure"})
+            return
+        try:
+            timeout = max(5.0, min(float(timeout_str) if timeout_str else 20.0, 120.0))
+            test_kb = max(0, min(int(test_kb_str) if test_kb_str else 100, 4096))
+        except ValueError as e:
+            self._send_json({"ok": False, "error": str(e) or "invalid parameters"})
+            return
+        res = self._controller.request_sync_once(
+            mode=mode, timeout=timeout, test_kb=test_kb, key_path=key_path
+        )
+        self._send_json(res)
 
     def _handle_lights(self, address, on):
         """Toggle a controller's lights, remembered across reconnects."""

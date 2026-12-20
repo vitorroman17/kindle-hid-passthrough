@@ -18,6 +18,9 @@ import asyncio
 import os
 import sys
 import threading
+import time
+
+_PROCESS_START_T = time.monotonic()
 
 # Add current directory to path for imports
 sys.path.insert(0, '/mnt/us/kindle_hid_passthrough')
@@ -195,6 +198,23 @@ def main():
                         help='Scan BLE and Classic sequentially')
     parser.add_argument('--diagnostics', action='store_true',
                         help='Print a read-only diagnostics dump for bug reports')
+    parser.add_argument('--sync-once', action='store_true',
+                        help='Run one BLE L2CAP CoC sync window and exit')
+    parser.add_argument('--sync-mode', type=str, choices=['secure', 'insecure'],
+                        default='insecure',
+                        help='L2CAP mode: secure (bonded) or insecure (HMAC)')
+    parser.add_argument('--sync-timeout', type=float, default=20.0,
+                        help='Advertising window timeout in seconds')
+    parser.add_argument('--sync-key', type=str,
+                        default='/mnt/us/koreader/plugins/achar.koplugin/chave.hex',
+                        help='Path to shared HMAC key (chave.hex)')
+    parser.add_argument('--sync-keys-file', type=str,
+                        default='/mnt/us/koreader/settings/caixa-postal/ble_sync_keys.json',
+                        help='Path to dedicated BLE sync JsonKeyStore')
+    parser.add_argument('--sync-test-kb', type=int, default=100,
+                        help='Payload size in KB for Phase 1 bidirectional test')
+    parser.add_argument('--sync-stats-json', type=str, default=None,
+                        help='Optional path to write JSON metrics')
 
     args = parser.parse_args()
 
@@ -226,6 +246,19 @@ def main():
     if args.pair:
         asyncio.run(pair_mode(protocol_override, sequential=args.sequential))
         return
+
+    if args.sync_once:
+        from sync_ble import run_sync_once
+        rc = asyncio.run(run_sync_once(
+            mode=args.sync_mode,
+            timeout=args.sync_timeout,
+            key_path=args.sync_key,
+            keys_file=args.sync_keys_file,
+            test_kb=args.sync_test_kb,
+            stats_json_path=args.sync_stats_json,
+            process_start_t=_PROCESS_START_T,
+        ))
+        sys.exit(rc)
 
     address = args.address
 

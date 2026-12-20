@@ -434,7 +434,7 @@ class HIDHost(ClassicMixin, BLEMixin):
         def configure(device):
             device.classic_enabled = (bool(self.classic_devices)
                                       or bool(self.media_remote))
-            device.le_enabled = bool(self.ble_devices)
+            device.le_enabled = True
             device.discoverable = False
             if pairing:
                 # No inbound links while pairing; run mode re-enables page scan.
@@ -868,6 +868,27 @@ class HIDHost(ClassicMixin, BLEMixin):
     async def stop_beacon(self):
         if self.beacon:
             await self.beacon.stop()
+
+    async def run_sync_window(
+        self,
+        mode: str = 'insecure',
+        timeout: float = 20.0,
+        test_kb: int = 100,
+        key_path: Optional[str] = None,
+    ) -> dict:
+        if not self.device:
+            return {'ok': False, 'error': 'Bluetooth stopped'}
+        import sync_ble
+        beacon_was_active = bool(self.beacon and self.beacon.active)
+        if beacon_was_active:
+            await self.beacon.stop()
+        return await sync_ble.run_on_device(
+            self.device,
+            key_path=key_path or sync_ble.DEFAULT_KEY_PATH,
+            mode=mode,
+            timeout=timeout,
+            test_kb=test_kb,
+        )
 
     # ==================== PAIRING ====================
 

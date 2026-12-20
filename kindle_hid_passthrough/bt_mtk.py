@@ -157,6 +157,10 @@ def _evict_holders(device_path, settle):
 
 
 class MtkChip(BtChip):
+    def __init__(self, kindle):
+        super().__init__(kindle)
+        self._bt_enabled_by_us = False
+
     def prepare(self):
         device_path = self.kindle.device_path if self.kindle else '/dev/stpbt'
         settle = config.bt_settle_time
@@ -200,12 +204,40 @@ class MtkChip(BtChip):
         log.warning(f"{device_path} still busy after cleanup")
         return False
 
+    def _wmt_bt_is_off(self):
+        try:
+            r = subprocess.run([WMT_CLI, 'status'], capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return r.returncode == 0 and 'Bluetooth: off' in (r.stdout or '')
+
     def pre_open(self):
         if not os.path.exists(WMT_CLI):
             return
+        if not self._wmt_bt_is_off():
+            return
         try:
-            r = subprocess.run([WMT_CLI, 'bluetooth', 'on'], capture_output=True, timeout=10)
+            r = subprocess.run([WMT_CLI, 'bluetooth', 'enable'], capture_output=True, timeout=10)
         except subprocess.TimeoutExpired:
             raise RuntimeError("wmt_service has not brought Bluetooth up yet")
-        if r.returncode != 0:
-            log.warning(f"wmt_cli bluetooth on exited {r.returncode}, opening anyway")
+        if r.returncode == 0:
+            self._bt_enabled_by_us = True
+        else:
+            log.warning(f"wmt_cli bluetooth enable exited {r.returncode}, opening anyway")
+
+    def _disable_bt_if_ours(self):
+        if not self._bt_enabled_by_us or not os.path.exists(WMT_CLI):
+            return
+        self._bt_enabled_by_us = False
+        try:
+            r = subprocess.run([WMT_CLI, 'bluetooth', 'disable'], capture_output=True, timeout=10)
+            if r.returncode != 0:
+                log.warning(f"wmt_cli bluetooth disable exited {r.returncode}")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log.warning(f"wmt_cli bluetooth disable failed: {e}")
+
+    def power_off(self):
+        self._disable_bt_if_ours()
+
+    def on_transport_close(self):
+        self._disable_bt_if_ours()
