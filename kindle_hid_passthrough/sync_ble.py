@@ -72,17 +72,37 @@ ACHAR_SH_PATH = '/mnt/us/koreader/plugins/achar.koplugin/achar.sh'
 MAX_FRAME_BYTES = 16 * 1024 * 1024
 
 
-def next_sync_counter(counter_file: str = DEFAULT_COUNTER_FILE) -> int:
-    """Return a monotonically increasing 32-bit unsigned counter persisted on disk."""
+def next_sync_counter(
+    counter_file: str = DEFAULT_COUNTER_FILE,
+    now: Optional[float] = None,
+) -> int:
+    """Return a monotonically increasing 32-bit unsigned counter persisted on disk.
+
+    If the file is missing or unreadable, seed from int(time.time()) so a wiped
+    counter file never regresses below the peer's persisted sync_ultimo_cnt.
+    The clock is only used as a seed, never for validation.
+    """
     current = 0
+    seeded = False
     try:
         with open(counter_file, 'r', encoding='utf-8') as f:
             raw = f.read().strip()
-            if raw:
-                current = max(0, int(raw))
+        if raw:
+            val = int(raw)
+            if val > 0:
+                current = val
+            else:
+                seeded = True
+        else:
+            seeded = True
     except (OSError, ValueError):
-        current = 0
-    nxt = (current + 1) & 0xFFFFFFFF
+        seeded = True
+
+    if seeded:
+        seed = max(1, int(time.time() if now is None else now)) & 0xFFFFFFFF
+        nxt = max(current + 1, seed) & 0xFFFFFFFF
+    else:
+        nxt = (current + 1) & 0xFFFFFFFF
     if nxt == 0:
         nxt = 1
     parent = os.path.dirname(counter_file)

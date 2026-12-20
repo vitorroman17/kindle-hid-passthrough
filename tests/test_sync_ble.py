@@ -119,11 +119,22 @@ def test_hello_roundtrip_and_rejections():
 def test_next_sync_counter_monotonic_and_persisted():
     with tempfile.TemporaryDirectory() as td:
         cf = os.path.join(td, 'ble_sync_counter')
-        assert sync_ble.next_sync_counter(cf) == 1
-        assert sync_ble.next_sync_counter(cf) == 2
-        assert sync_ble.next_sync_counter(cf) == 3
+        # Missing file seeds from now
+        assert sync_ble.next_sync_counter(cf, now=1797796515) == 1797796515
+        assert sync_ble.next_sync_counter(cf, now=1797796515) == 1797796516
+        assert sync_ble.next_sync_counter(cf, now=1000) == 1797796517
         with open(cf, 'r', encoding='utf-8') as f:
-            assert f.read().strip() == '3'
+            assert f.read().strip() == '1797796517'
+
+        # Corrupt / unreadable file re-seeds from now
+        with open(cf, 'w', encoding='utf-8') as f:
+            f.write('lixo\n')
+        assert sync_ble.next_sync_counter(cf, now=1797797000) == 1797797000
+
+        # Empty file re-seeds from now
+        with open(cf, 'w', encoding='utf-8') as f:
+            f.write('')
+        assert sync_ble.next_sync_counter(cf, now=1797797050) == 1797797050
 
 
 def test_acquire_and_release_achar_pause():
