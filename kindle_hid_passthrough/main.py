@@ -218,6 +218,14 @@ def main():
                         help='Payload size in KB for Phase 1 bidirectional test')
     parser.add_argument('--sync-stats-json', type=str, default=None,
                         help='Optional path to write JSON metrics')
+    parser.add_argument('--sync-tx-chunk', type=int, default=4096,
+                        help='TX write chunk size in bytes for sync session')
+    parser.add_argument('--sync-tx-mps-cap', type=int, default=0,
+                        help='Optional cap on outbound L2CAP peer_mps (0 = no cap)')
+    parser.add_argument('--sync-tx-drain-each', action='store_true',
+                        help='Drain L2CAP and ACL queues after each TX chunk')
+    parser.add_argument('--sync-tx-max-inflight', type=int, default=0,
+                        help='Optional cap on ACL max_in_flight during sync TX (0 = no cap)')
 
     args = parser.parse_args()
 
@@ -261,6 +269,10 @@ def main():
             test_kb=args.sync_test_kb,
             stats_json_path=args.sync_stats_json,
             process_start_t=_PROCESS_START_T,
+            tx_chunk=args.sync_tx_chunk,
+            tx_mps_cap=args.sync_tx_mps_cap,
+            tx_drain_each=args.sync_tx_drain_each,
+            tx_max_inflight=args.sync_tx_max_inflight,
         ))
         sys.exit(rc)
 

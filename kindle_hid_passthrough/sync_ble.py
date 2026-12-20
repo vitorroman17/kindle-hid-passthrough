@@ -352,10 +352,94 @@ class _ChannelReader:
         return out
 
 
-async def _write_chunked(channel, data: bytes, chunk_size: int = 4096):
-    for offset in range(0, len(data), chunk_size):
-        channel.write(data[offset:offset + chunk_size])
+def _acl_queue_snapshot(conn) -> Optional[dict]:
+    """Defensive snapshot of Bumble's DataPacketQueue for a connection."""
+    q = getattr(conn, 'acl_packet_queue', None)
+    if q is None:
+        return None
+    handle = getattr(conn, 'handle', None)
+    conn_states = getattr(q, '_connection_state', None)
+    state = conn_states.get(handle) if isinstance(conn_states, dict) else None
+    packets = getattr(q, '_packets', None)
+    pending = 0
+    if packets is not None and handle is not None:
+        try:
+            pending = sum(1 for item in packets if len(item) >= 2 and item[1] == handle)
+        except Exception:
+            pending = -1
+    host = getattr(conn, 'host', None)
+    shared_with_classic = (
+        (q is getattr(host, 'acl_packet_queue', None))
+        if host is not None
+        else None
+    )
+    return {
+        'handle': handle,
+        'max_packet_size': getattr(q, 'max_packet_size', None),
+        'max_in_flight': getattr(q, 'max_in_flight', None),
+        'queued': getattr(q, 'queued', None),
+        'completed': getattr(q, 'completed', None),
+        'in_flight': getattr(state, 'in_flight', 0) if state is not None else 0,
+        'pending': pending,
+        'shared_with_classic': shared_with_classic,
+    }
+
+
+async def _drain_acl_queue(conn, timeout: float = 20.0) -> None:
+    """Wait until both in_flight and pending ACL packets for conn reach zero.
+
+    Avoids Bumble DataPacketQueue.drain()'s Event.set()/clear() race and
+    exits promptly if the connection disconnects.
+    """
+    q = getattr(conn, 'acl_packet_queue', None)
+    handle = getattr(conn, 'handle', None)
+    if q is None or handle is None or not hasattr(q, 'drain'):
+        return
+    deadline = time.monotonic() + timeout
+    while True:
+        if getattr(conn, 'is_disconnected', False):
+            return
+        snap = _acl_queue_snapshot(conn)
+        if snap is None or (snap['in_flight'] == 0 and snap['pending'] == 0):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise asyncio.TimeoutError(
+                f'ACL queue drain timeout (in_flight={snap["in_flight"]}, pending={snap["pending"]})'
+            )
+        conn_states = getattr(q, '_connection_state', None)
+        if not isinstance(conn_states, dict) or handle not in conn_states:
+            return
+        step = min(0.25, remaining)
+        try:
+            await asyncio.wait_for(q.drain(handle), timeout=step)
+        except asyncio.TimeoutError:
+            continue
+        except ValueError:
+            return
+        snap_after = _acl_queue_snapshot(conn)
+        if snap_after is not None and (snap_after['in_flight'] > 0 or snap_after['pending'] > 0):
+            await asyncio.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
+
+
+async def _write_chunked(
+    channel,
+    data: bytes,
+    chunk_size: int = 4096,
+    conn=None,
+    drain_each: bool = False,
+    drain_timeout: float = 20.0,
+):
+    step = max(1, int(chunk_size))
+    for offset in range(0, len(data), step):
+        channel.write(data[offset:offset + step])
+        if drain_each:
+            await channel.drain()
+            if conn is not None:
+                await _drain_acl_queue(conn, timeout=drain_timeout)
     await channel.drain()
+    if conn is not None:
+        await _drain_acl_queue(conn, timeout=drain_timeout)
 
 
 async def _handle_sync_session(
@@ -368,6 +452,10 @@ async def _handle_sync_session(
     t_adv_start: float,
     t_conn: Optional[float],
     stats: dict,
+    tx_chunk: int = 4096,
+    tx_mps_cap: int = 0,
+    tx_drain_each: bool = False,
+    tx_max_inflight: int = 0,
 ):
     t_chan_open = time.monotonic()
     conn = channel.connection
@@ -376,66 +464,112 @@ async def _handle_sync_session(
     stats['l2cap_open_ms'] = round((t_chan_open - t_adv_start) * 1000, 1)
     stats['mtu'] = channel.peer_mtu
     stats['mps'] = channel.peer_mps
+    stats['tx_chunk'] = int(tx_chunk)
+    stats['tx_mps_cap'] = int(tx_mps_cap)
+    stats['tx_drain_each'] = bool(tx_drain_each)
+    stats['tx_max_inflight'] = int(tx_max_inflight)
 
-    if mode == 'secure':
-        wait_end = time.monotonic() + 8.0
-        while not getattr(conn, 'is_encrypted', False) and time.monotonic() < wait_end:
-            await asyncio.sleep(0.05)
-        if not getattr(conn, 'is_encrypted', False):
-            stats['encrypted'] = False
-            raise PermissionError('secure mode requires encrypted LE link')
+    orig_peer_mps = channel.peer_mps
+    q = getattr(conn, 'acl_packet_queue', None)
+    orig_max_in_flight = getattr(q, 'max_in_flight', None) if q is not None else None
+    try:
+        if mode == 'secure':
+            wait_end = time.monotonic() + 8.0
+            while not getattr(conn, 'is_encrypted', False) and time.monotonic() < wait_end:
+                await asyncio.sleep(0.05)
+            if not getattr(conn, 'is_encrypted', False):
+                stats['encrypted'] = False
+                raise PermissionError('secure mode requires encrypted LE link')
 
-    stats['encrypted'] = bool(getattr(conn, 'is_encrypted', False))
-    reader = _ChannelReader(channel)
+        stats['encrypted'] = bool(getattr(conn, 'is_encrypted', False))
+        reader = _ChannelReader(channel)
 
-    # 1. Authenticated HELLO exchange
-    t_hs0 = time.monotonic()
-    my_nonce = os.urandom(8)
-    peer_hello_raw = await reader.read_exact(HELLO_LEN, timeout=10.0)
-    peer_hello = parse_hello(peer_hello_raw, key, seen_nonces=seen_nonces)
-    peer_nonce = peer_hello['nonce']
-    stats['peer_timestamp'] = peer_hello['timestamp']
-    stats['local_timestamp'] = int(time.time())
-    stats['clock_diff_s'] = peer_hello['clock_diff_s']
-    await _write_chunked(channel, build_hello(key, flags, my_nonce))
-    t_hs1 = time.monotonic()
-    stats['handshake_ms'] = round((t_hs1 - t_hs0) * 1000, 1)
+        # 1. Authenticated HELLO exchange
+        t_hs0 = time.monotonic()
+        my_nonce = os.urandom(8)
+        peer_hello_raw = await reader.read_exact(HELLO_LEN, timeout=10.0)
+        peer_hello = parse_hello(peer_hello_raw, key, seen_nonces=seen_nonces)
+        peer_nonce = peer_hello['nonce']
+        stats['peer_timestamp'] = peer_hello['timestamp']
+        stats['local_timestamp'] = int(time.time())
+        stats['clock_diff_s'] = peer_hello['clock_diff_s']
+        await _write_chunked(channel, build_hello(key, flags, my_nonce), conn=conn, drain_timeout=10.0)
+        t_hs1 = time.monotonic()
+        stats['handshake_ms'] = round((t_hs1 - t_hs0) * 1000, 1)
 
-    # 2. Receive frame from S24
-    t_rx0 = time.monotonic()
-    header = await reader.read_exact(FRAME_HEADER_LEN, timeout=15.0)
-    frame_type, payload_len = struct.unpack('>BI', header)
-    if payload_len > MAX_FRAME_BYTES:
-        raise ValueError(f'frame too large: {payload_len}')
-    rx_payload = await reader.read_exact(payload_len, timeout=30.0)
-    rx_mac = await reader.read_exact(FRAME_MAC_LEN, timeout=10.0)
-    verify_frame(key, my_nonce, frame_type, rx_payload, rx_mac)
-    t_rx1 = time.monotonic()
-    rx_ms = max((t_rx1 - t_rx0) * 1000, 0.1)
-    stats['rx_bytes'] = payload_len
-    stats['rx_ms'] = round(rx_ms, 1)
-    stats['rx_kbps'] = round((payload_len / 1024.0) / (rx_ms / 1000.0), 2)
-    stats['rx_sha256'] = hashlib.sha256(rx_payload).hexdigest()
+        # 2. Receive frame from S24
+        t_rx0 = time.monotonic()
+        header = await reader.read_exact(FRAME_HEADER_LEN, timeout=15.0)
+        frame_type, payload_len = struct.unpack('>BI', header)
+        if payload_len > MAX_FRAME_BYTES:
+            raise ValueError(f'frame too large: {payload_len}')
+        rx_payload = await reader.read_exact(payload_len, timeout=30.0)
+        rx_mac = await reader.read_exact(FRAME_MAC_LEN, timeout=10.0)
+        verify_frame(key, my_nonce, frame_type, rx_payload, rx_mac)
+        t_rx1 = time.monotonic()
+        rx_ms = max((t_rx1 - t_rx0) * 1000, 0.1)
+        stats['rx_bytes'] = payload_len
+        stats['rx_ms'] = round(rx_ms, 1)
+        stats['rx_kbps'] = round((payload_len / 1024.0) / (rx_ms / 1000.0), 2)
+        stats['rx_sha256'] = hashlib.sha256(rx_payload).hexdigest()
 
-    # 3. Send frame back to S24
-    tx_payload = os.urandom(max(0, int(test_kb)) * 1024)
-    tx_frame = encode_frame(key, peer_nonce, FRAME_TYPE_TEST, tx_payload)
-    t_tx0 = time.monotonic()
-    await _write_chunked(channel, tx_frame)
-    t_tx1 = time.monotonic()
-    tx_ms = max((t_tx1 - t_tx0) * 1000, 0.1)
-    stats['tx_bytes'] = len(tx_payload)
-    stats['tx_ms'] = round(tx_ms, 1)
-    stats['tx_kbps'] = round((len(tx_payload) / 1024.0) / (tx_ms / 1000.0), 2)
-    stats['tx_sha256'] = hashlib.sha256(tx_payload).hexdigest()
+        # 3. Send frame back to S24
+        if tx_mps_cap > 0:
+            channel.peer_mps = min(channel.peer_mps, int(tx_mps_cap))
+        stats['tx_mps_effective'] = channel.peer_mps
+        if tx_max_inflight > 0 and q is not None and orig_max_in_flight is not None:
+            q.max_in_flight = min(orig_max_in_flight, int(tx_max_inflight))
+        stats['acl_before'] = _acl_queue_snapshot(conn)
+        stats['tx_credits_before'] = getattr(channel, 'credits', None)
 
-    # 4. Wait for ACK
-    ack = await reader.read_exact(1, timeout=10.0)
-    if ack != ACK_BYTE:
-        raise ValueError(f'unexpected ACK: {ack.hex()}')
-    t_end = time.monotonic()
-    stats['total_transfer_ms'] = round((t_end - t_hs0) * 1000, 1)
-    stats['ok'] = True
+        tx_payload = os.urandom(max(0, int(test_kb)) * 1024)
+        tx_frame = encode_frame(key, peer_nonce, FRAME_TYPE_TEST, tx_payload)
+        stats['tx_bytes'] = len(tx_payload)
+        stats['tx_sha256'] = hashlib.sha256(tx_payload).hexdigest()
+
+        t_tx0 = time.monotonic()
+        if tx_drain_each:
+            await _write_chunked(
+                channel,
+                tx_frame,
+                chunk_size=tx_chunk,
+                conn=conn,
+                drain_each=True,
+                drain_timeout=20.0,
+            )
+            stats['tx_queue_ms'] = None
+            stats['tx_drain_ms'] = round((time.monotonic() - t_tx0) * 1000, 1)
+        else:
+            step = max(1, int(tx_chunk))
+            for offset in range(0, len(tx_frame), step):
+                channel.write(tx_frame[offset:offset + step])
+            await channel.drain()
+            t_q1 = time.monotonic()
+            stats['tx_queue_ms'] = round((t_q1 - t_tx0) * 1000, 1)
+            await _drain_acl_queue(conn, timeout=20.0)
+            stats['tx_drain_ms'] = round((time.monotonic() - t_q1) * 1000, 1)
+        t_tx1 = time.monotonic()
+        tx_ms = max((t_tx1 - t_tx0) * 1000, 0.1)
+        stats['tx_ms'] = round(tx_ms, 1)
+        stats['tx_kbps'] = round((len(tx_payload) / 1024.0) / (tx_ms / 1000.0), 2)
+
+        # 4. Wait for ACK
+        ack = await reader.read_exact(1, timeout=10.0)
+        if ack != ACK_BYTE:
+            raise ValueError(f'unexpected ACK: {ack.hex()}')
+        t_end = time.monotonic()
+        stats['total_transfer_ms'] = round((t_end - t_hs0) * 1000, 1)
+        stats['ok'] = True
+    finally:
+        stats['acl_final'] = _acl_queue_snapshot(conn)
+        stats['tx_credits_final'] = getattr(channel, 'credits', None)
+        out_q = getattr(channel, 'out_queue', None)
+        stats['tx_out_queue_final'] = len(out_q) if out_q is not None else None
+        out_sdu = getattr(channel, 'out_sdu', None)
+        stats['tx_out_sdu_final'] = len(out_sdu) if out_sdu else 0
+        channel.peer_mps = orig_peer_mps
+        if q is not None and orig_max_in_flight is not None:
+            q.max_in_flight = orig_max_in_flight
 
 
 async def run_on_device(
@@ -448,6 +582,10 @@ async def run_on_device(
     stop_event: Optional[asyncio.Event] = None,
     process_start_t: Optional[float] = None,
     counter_file: str = DEFAULT_COUNTER_FILE,
+    tx_chunk: int = 4096,
+    tx_mps_cap: int = 0,
+    tx_drain_each: bool = False,
+    tx_max_inflight: int = 0,
 ) -> dict:
     """Advertise sync beacon, accept one L2CAP CoC session, exchange test_kb each way."""
     if mode not in ('secure', 'insecure'):
@@ -506,7 +644,11 @@ async def run_on_device(
         active_channel = channel
         try:
             await _handle_sync_session(
-                channel, key, mode, flags, test_kb, seen_nonces, t_adv_start, t_conn, stats
+                channel, key, mode, flags, test_kb, seen_nonces, t_adv_start, t_conn, stats,
+                tx_chunk=tx_chunk,
+                tx_mps_cap=tx_mps_cap,
+                tx_drain_each=tx_drain_each,
+                tx_max_inflight=tx_max_inflight,
             )
             log.success(
                 f'[SyncBLE] Exchange OK ({mode}): rx={stats["rx_bytes"]}B '
@@ -653,6 +795,10 @@ async def run_sync_once(
     psm: int = DEFAULT_PSM,
     stats_json_path: Optional[str] = None,
     process_start_t: Optional[float] = None,
+    tx_chunk: int = 4096,
+    tx_mps_cap: int = 0,
+    tx_drain_each: bool = False,
+    tx_max_inflight: int = 0,
 ) -> int:
     """Standalone one-shot mode: cooperatively pause achar.sh, open /dev/stpbt, run one sync window, release radio."""
     if process_start_t is None:
@@ -706,6 +852,10 @@ async def run_sync_once(
                 stop_event=stop_event,
                 process_start_t=process_start_t,
                 counter_file=counter_file,
+                tx_chunk=tx_chunk,
+                tx_mps_cap=tx_mps_cap,
+                tx_drain_each=tx_drain_each,
+                tx_max_inflight=tx_max_inflight,
             )
     except Exception as e:
         stats['error'] = errstr(e)

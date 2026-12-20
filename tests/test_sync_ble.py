@@ -256,3 +256,97 @@ def test_mtk_chip_does_not_disable_if_already_on():
         chip.on_transport_close()
 
     assert calls == [[bt_mtk.WMT_CLI, 'status']]
+
+
+def test_acl_queue_snapshot_and_drain():
+    import asyncio
+
+    class FakeState:
+        def __init__(self, in_flight=0):
+            self.in_flight = in_flight
+            self.drained = asyncio.Event()
+            if in_flight == 0:
+                self.drained.set()
+
+    class FakeQueue:
+        def __init__(self):
+            self.max_packet_size = 251
+            self.max_in_flight = 8
+            self.queued = 3
+            self.completed = 1
+            self._packets = [('p1', 10), ('p2', 99)]
+            self._connection_state = {10: FakeState(in_flight=1)}
+
+        async def drain(self, handle):
+            state = self._connection_state.get(handle)
+            if state is None:
+                raise ValueError('no such connection')
+            await state.drained.wait()
+
+    class FakeHost:
+        def __init__(self, q):
+            self.acl_packet_queue = q
+
+    q = FakeQueue()
+    conn = types.SimpleNamespace(
+        handle=10, acl_packet_queue=q, host=FakeHost(q), is_disconnected=False
+    )
+    snap = sync_ble._acl_queue_snapshot(conn)
+    assert snap == {
+        'handle': 10,
+        'max_packet_size': 251,
+        'max_in_flight': 8,
+        'queued': 3,
+        'completed': 1,
+        'in_flight': 1,
+        'pending': 1,
+        'shared_with_classic': True,
+    }
+
+    # Simulate Event.set()/clear() race: first drain wakes while pending is still 1
+    async def run():
+        async def completer():
+            await asyncio.sleep(0.01)
+            q._connection_state[10].in_flight = 0
+            q._connection_state[10].drained.set()
+            await asyncio.sleep(0.03)
+            q._packets = [('p2', 99)]
+            q.completed = 3
+
+        task = asyncio.create_task(completer())
+        await sync_ble._drain_acl_queue(conn, timeout=2.0)
+        await task
+
+    asyncio.run(run())
+    snap2 = sync_ble._acl_queue_snapshot(conn)
+    assert snap2['in_flight'] == 0 and snap2['pending'] == 0
+
+
+def test_write_chunked_drain_each():
+    import asyncio
+
+    events = []
+
+    class FakeChannel:
+        def write(self, data):
+            events.append(('w', len(data)))
+
+        async def drain(self):
+            events.append(('cd', 0))
+
+    class FakeQueue:
+        def __init__(self):
+            self._packets = []
+            self._connection_state = {}
+
+        async def drain(self, handle):
+            events.append(('ad', handle))
+
+    conn = types.SimpleNamespace(handle=1, acl_packet_queue=FakeQueue(), is_disconnected=False)
+    asyncio.run(sync_ble._write_chunked(FakeChannel(), b'x' * 2500, chunk_size=1024, conn=conn, drain_each=True))
+    assert events == [
+        ('w', 1024), ('cd', 0),
+        ('w', 1024), ('cd', 0),
+        ('w', 452), ('cd', 0),
+        ('cd', 0),
+    ]
