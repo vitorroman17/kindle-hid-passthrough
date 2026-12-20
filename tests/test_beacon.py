@@ -8,24 +8,46 @@ pytest.importorskip('bumble')
 sys.path.insert(0, str(Path(__file__).parent.parent / 'kindle_hid_passthrough'))
 
 import beacon
-from bumble.hci import (
-    HCI_LE_Set_Advertising_Data_Command,
-    HCI_LE_Set_Advertising_Enable_Command,
-    HCI_LE_Set_Advertising_Parameters_Command,
-)
+from bumble.device import AdvertisingType
+from bumble.hci import OwnAddressType
 
 
-class FakeHost:
-    def __init__(self):
-        self.commands = []
+class FakeAdvSet:
+    def __init__(self, calls):
+        self._calls = calls
 
-    async def send_command(self, command, check_result=False):
-        self.commands.append(command)
+    async def set_advertising_data(self, data):
+        self._calls.append(('set_data', data))
 
 
 class FakeDevice:
     def __init__(self):
-        self.host = FakeHost()
+        self.calls = []
+        self.legacy_advertising_set = None
+
+    async def start_advertising(
+        self,
+        advertising_type,
+        own_address_type,
+        auto_restart,
+        advertising_data,
+        advertising_interval_min,
+        advertising_interval_max,
+    ):
+        self.calls.append((
+            'start',
+            advertising_type,
+            own_address_type,
+            auto_restart,
+            advertising_data,
+            advertising_interval_min,
+            advertising_interval_max,
+        ))
+        self.legacy_advertising_set = FakeAdvSet(self.calls)
+
+    async def stop_advertising(self):
+        self.calls.append(('stop',))
+        self.legacy_advertising_set = None
 
 
 def make():
@@ -36,11 +58,7 @@ def make():
         tasks.add(task)
         return task
 
-    return beacon.Beacon(device, track), device.host.commands, tasks
-
-
-def kinds(commands):
-    return [type(c) for c in commands]
+    return beacon.Beacon(device, track), device.calls, tasks
 
 
 def test_interval_units_clamped():
@@ -59,46 +77,44 @@ def test_rejects_bad_data():
 
 def test_starts_nonconnectable_and_stops_at_deadline():
     async def run():
-        b, cmds, _ = make()
-        await b.advertise(b'\x02\x01\x04', 1, 100)
+        b, calls, _ = make()
+        await b.advertise(b'\x02\x01\x04', 1, 10)
         assert b.active
-        params = cmds[0]
-        assert isinstance(params, HCI_LE_Set_Advertising_Parameters_Command)
-        assert params.advertising_type == beacon.ADV_NONCONN_IND
-        assert params.own_address_type == beacon.OWN_ADDRESS_PUBLIC
-        assert params.advertising_interval_min == 160
-        assert isinstance(cmds[1], HCI_LE_Set_Advertising_Data_Command)
-        assert cmds[1].advertising_data == b'\x02\x01\x04'
-        assert isinstance(cmds[2], HCI_LE_Set_Advertising_Enable_Command)
-        assert cmds[2].advertising_enable == 1
+        assert calls[0] == (
+            'start',
+            AdvertisingType.UNDIRECTED,
+            OwnAddressType.PUBLIC,
+            False,
+            b'\x02\x01\x04',
+            100,
+            100,
+        )
         await asyncio.sleep(1.3)
         assert not b.active
-        assert isinstance(cmds[-1], HCI_LE_Set_Advertising_Enable_Command)
-        assert cmds[-1].advertising_enable == 0
+        assert calls[-1] == ('stop',)
 
     asyncio.run(run())
 
 
 def test_second_call_only_updates_data():
     async def run():
-        b, cmds, _ = make()
+        b, calls, _ = make()
         await b.advertise(b'\x01', 30, 1000)
-        n = len(cmds)
+        n = len(calls)
         await b.advertise(b'\x02', 30, 1000)
-        assert kinds(cmds[n:]) == [HCI_LE_Set_Advertising_Data_Command]
-        assert cmds[-1].advertising_data == b'\x02'
+        assert calls[n:] == [('set_data', b'\x02')]
         await b.stop()
         assert not b.active
-        assert cmds[-1].advertising_enable == 0
+        assert calls[-1] == ('stop',)
 
     asyncio.run(run())
 
 
 def test_stop_without_start_is_noop():
     async def run():
-        b, cmds, _ = make()
+        b, calls, _ = make()
         await b.stop()
-        assert cmds == []
+        assert calls == []
 
     asyncio.run(run())
 

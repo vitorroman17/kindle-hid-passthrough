@@ -431,7 +431,7 @@ def test_session_attaches_reader_before_optimize_link():
     peer_nonce = os.urandom(8)
     peer_hello = sync_ble.build_hello(TEST_KEY, 0x01, peer_nonce, timestamp=1700000000)
 
-    async def fake_optimize(_conn, _stats):
+    async def fake_optimize(_conn, _stats, **_kwargs):
         # Sink must already be attached before _optimize_le_link runs!
         assert ch.sink is not None
         order.append('optimize_with_sink')

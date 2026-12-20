@@ -228,6 +228,8 @@ def main():
                         help='Optional cap on ACL max_in_flight during sync TX (0 = no cap)')
     parser.add_argument('--sync-optimize-link', action='store_true',
                         help='Opt-in DLE 251/2120us, LE 2M PHY, short interval and MPS alignment')
+    parser.add_argument('--sync-conn-interval-max', type=float, default=15.0,
+                        help='Max LE connection interval (ms) requested when --sync-optimize-link is enabled')
     parser.add_argument('--sync-debug-log', type=str, default=None,
                         help='Optional path to write bumble.host DEBUG log during sync-once')
 
@@ -279,6 +281,7 @@ def main():
             tx_max_inflight=args.sync_tx_max_inflight,
             optimize_link=args.sync_optimize_link,
             debug_log_path=args.sync_debug_log,
+            conn_interval_max=args.sync_conn_interval_max,
         ))
         sys.exit(rc)
 

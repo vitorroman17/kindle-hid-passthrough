@@ -15,12 +15,8 @@ stop(), and when the host shuts down (the task is tracked by the host).
 
 import asyncio
 
-from bumble.hci import (
-    Address,
-    HCI_LE_Set_Advertising_Data_Command,
-    HCI_LE_Set_Advertising_Enable_Command,
-    HCI_LE_Set_Advertising_Parameters_Command,
-)
+from bumble.device import AdvertisingType
+from bumble.hci import OwnAddressType
 from logging_utils import errstr, log
 
 ADV_NONCONN_IND = 0x03
@@ -49,40 +45,42 @@ class Beacon:
     def active(self) -> bool:
         return self._task is not None and not self._task.done()
 
-    async def _send(self, command):
-        await self.device.host.send_command(command, check_result=True)
-
     async def advertise(self, data: bytes, seconds: float, interval_ms: int = 1000):
         if not data or len(data) > MAX_DATA:
             raise ValueError(f"advertising data must be 1..{MAX_DATA} bytes")
         seconds = max(1.0, min(float(seconds), MAX_SECONDS))
+        ms = max(MIN_INTERVAL_MS, min(MAX_INTERVAL_MS, int(interval_ms)))
         loop = asyncio.get_running_loop()
         if self.active:
-            await self._send(HCI_LE_Set_Advertising_Data_Command(advertising_data=data))
+            adv_set = getattr(self.device, 'legacy_advertising_set', None)
+            if adv_set is not None and hasattr(adv_set, 'set_advertising_data'):
+                await adv_set.set_advertising_data(data)
+            else:
+                await self.device.start_advertising(
+                    advertising_type=AdvertisingType.UNDIRECTED,
+                    own_address_type=OwnAddressType.PUBLIC,
+                    auto_restart=False,
+                    advertising_data=data,
+                    advertising_interval_min=ms,
+                    advertising_interval_max=ms,
+                )
             self._deadline = loop.time() + seconds
             return
-        units = interval_units(interval_ms)
-        await self._send(HCI_LE_Set_Advertising_Parameters_Command(
-            advertising_interval_min=units,
-            advertising_interval_max=units,
-            advertising_type=ADV_NONCONN_IND,
-            own_address_type=OWN_ADDRESS_PUBLIC,
-            peer_address_type=0,
-            peer_address=Address.ANY,
-            advertising_channel_map=ALL_CHANNELS,
-            advertising_filter_policy=0,
-        ))
-        await self._send(HCI_LE_Set_Advertising_Data_Command(advertising_data=data))
-        await self._send(HCI_LE_Set_Advertising_Enable_Command(advertising_enable=1))
+        await self.device.start_advertising(
+            advertising_type=AdvertisingType.UNDIRECTED,
+            own_address_type=OwnAddressType.PUBLIC,
+            auto_restart=False,
+            advertising_data=data,
+            advertising_interval_min=ms,
+            advertising_interval_max=ms,
+        )
         self._deadline = loop.time() + seconds
         self._task = self._track_task(asyncio.create_task(self._run()))
-        log.info(f"[Beacon] Advertising {len(data)} bytes for {seconds:.0f}s")
+        log.info(f"[Beacon] Advertising {len(data)} bytes for {seconds:.0f}s (interval={ms}ms)")
 
     async def _disable(self):
         try:
-            await asyncio.wait_for(
-                self._send(HCI_LE_Set_Advertising_Enable_Command(advertising_enable=0)),
-                timeout=2.0)
+            await asyncio.wait_for(self.device.stop_advertising(), timeout=2.0)
             log.info("[Beacon] Stopped")
         except Exception as e:
             log.warning(f"[Beacon] Could not stop advertising: {errstr(e)}")

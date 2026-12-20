@@ -893,6 +893,7 @@ class HIDHost(ClassicMixin, BLEMixin):
             mode=mode,
             timeout=timeout,
             test_kb=test_kb,
+            optimize_link=True,
         )
 
     # ==================== PAIRING ====================

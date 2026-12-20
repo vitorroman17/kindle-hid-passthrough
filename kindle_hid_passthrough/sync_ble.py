@@ -516,7 +516,7 @@ async def _collect_host_caps(device) -> dict:
     return caps
 
 
-async def _optimize_le_link(conn, stats: dict) -> None:
+async def _optimize_le_link(conn, stats: dict, conn_interval_max: float = 15.0) -> None:
     """Best-effort DLE (tx_time=2120 us), LE 2M PHY, and short conn interval.
 
     On Kindle PW6 (MediaTek Bellatrix4), max_tx_time otherwise stays stuck at
@@ -543,8 +543,10 @@ async def _optimize_le_link(conn, stats: dict) -> None:
     upd = getattr(conn, 'update_parameters', None)
     if callable(upd):
         try:
+            iv_max = max(7.5, float(conn_interval_max))
+            stats['conn_interval_req'] = [7.5, iv_max]
             await asyncio.wait_for(
-                upd(7.5, 15.0, 0, 5000.0, use_l2cap=True), timeout=1.5
+                upd(7.5, iv_max, 0, 5000.0, use_l2cap=True), timeout=1.5
             )
             stats['conn_param_req'] = 'ok'
         except Exception as e:
@@ -586,6 +588,7 @@ async def _handle_sync_session(
     tx_drain_each: bool = False,
     tx_max_inflight: int = 0,
     optimize_link: bool = False,
+    conn_interval_max: float = 15.0,
 ):
     t_chan_open = time.monotonic()
     conn = channel.connection
@@ -693,7 +696,7 @@ async def _handle_sync_session(
         stats['encrypted'] = bool(getattr(conn, 'is_encrypted', False))
         stats['optimize_link'] = bool(optimize_link)
         if optimize_link:
-            await _optimize_le_link(conn, stats)
+            await _optimize_le_link(conn, stats, conn_interval_max=conn_interval_max)
 
         # 1. Authenticated HELLO exchange
         t_hs0 = time.monotonic()
@@ -822,6 +825,7 @@ async def run_on_device(
     tx_drain_each: bool = False,
     tx_max_inflight: int = 0,
     optimize_link: bool = False,
+    conn_interval_max: float = 15.0,
 ) -> dict:
     """Advertise sync beacon, accept one L2CAP CoC session, exchange test_kb each way."""
     if mode not in ('secure', 'insecure'):
@@ -887,6 +891,7 @@ async def run_on_device(
                 tx_drain_each=tx_drain_each,
                 tx_max_inflight=tx_max_inflight,
                 optimize_link=optimize_link,
+                conn_interval_max=conn_interval_max,
             )
             log.success(
                 f'[SyncBLE] Exchange OK ({mode}): rx={stats["rx_bytes"]}B '
@@ -1039,6 +1044,7 @@ async def run_sync_once(
     tx_max_inflight: int = 0,
     optimize_link: bool = False,
     debug_log_path: Optional[str] = None,
+    conn_interval_max: float = 15.0,
 ) -> int:
     """Standalone one-shot mode: cooperatively pause achar.sh, open /dev/stpbt, run one sync window, release radio."""
     if process_start_t is None:
@@ -1118,6 +1124,7 @@ async def run_sync_once(
                 tx_drain_each=tx_drain_each,
                 tx_max_inflight=tx_max_inflight,
                 optimize_link=optimize_link,
+                conn_interval_max=conn_interval_max,
             )
     except Exception as e:
         stats['error'] = errstr(e)

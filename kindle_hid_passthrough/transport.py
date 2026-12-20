@@ -12,7 +12,11 @@ except ImportError:
     termios = None
 
 from bumble.device import Device
-from bumble.hci import HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST_COMMAND, LeFeatureMask
+from bumble.hci import (
+    HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST_COMMAND,
+    HCI_Read_BD_ADDR_Command,
+    LeFeatureMask,
+)
 from bumble.transport import open_transport
 from bumble.transport.common import StreamPacketSink, StreamPacketSource, Transport
 
@@ -244,6 +248,16 @@ async def create_bumble_device(transport_spec=None, configure=None):
             log.error("HCI Reset timed out")
             chip().on_hci_reset_timeout()
             raise
+
+        try:
+            bd_resp = await asyncio.wait_for(
+                device.host.send_sync_command(HCI_Read_BD_ADDR_Command()),
+                timeout=2.0,
+            )
+            bd_addr = getattr(bd_resp, 'bd_addr', None) or device.public_address
+        except Exception:
+            bd_addr = device.public_address
+        device.irk = (bytes(bd_addr) * 3)[:16]
 
         device.address_resolution_offload = (
             device.host.supports_le_features(LeFeatureMask.LL_PRIVACY)

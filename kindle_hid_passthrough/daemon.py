@@ -267,11 +267,12 @@ async def main():
     daemon.on_pointer_change = _cursor_for_pointer
 
     # Start embedded API server
-    server = APIServer(('127.0.0.1', PORT), RequestHandler)
+    api_port = int(os.environ.get('KINDLE_HID_API_PORT', str(PORT)))
+    server = APIServer(('127.0.0.1', api_port), RequestHandler)
     server.controller = controller
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
-    log.info(f"API server listening on port {PORT}")
+    log.info(f"API server listening on port {api_port}")
 
     monitor = PowerMonitor(controller)
     monitor.start()
