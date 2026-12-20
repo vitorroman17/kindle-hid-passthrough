@@ -22,6 +22,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import os
 import signal
 import struct
@@ -32,7 +33,17 @@ from typing import Optional
 
 from bumble.core import BT_LE_TRANSPORT
 from bumble.device import AdvertisingType
-from bumble.hci import OwnAddressType, Phy
+from bumble.hci import (
+    HCI_AclDataPacket,
+    HCI_LE_READ_MAXIMUM_DATA_LENGTH_COMMAND,
+    HCI_LE_READ_SUGGESTED_DEFAULT_DATA_LENGTH_COMMAND,
+    HCI_LE_SET_DATA_LENGTH_COMMAND,
+    HCI_LE_WRITE_SUGGESTED_DEFAULT_DATA_LENGTH_COMMAND,
+    HCI_LE_Read_Maximum_Data_Length_Command,
+    HCI_LE_Read_Suggested_Default_Data_Length_Command,
+    OwnAddressType,
+    Phy,
+)
 from bumble.keys import JsonKeyStore
 from bumble.l2cap import LeCreditBasedChannelSpec
 from bumble.pairing import PairingConfig, PairingDelegate
@@ -456,6 +467,55 @@ async def _drain_acl_queue(conn, timeout: float = 20.0) -> None:
             await asyncio.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
 
 
+async def _collect_host_caps(device) -> dict:
+    """Collect LE ACL flow control and Data Length capabilities after reset."""
+    host = getattr(device, 'host', None)
+    if host is None:
+        return {}
+    supports = getattr(host, 'supports_command', lambda _cmd: None)
+    le_q = getattr(host, 'le_acl_packet_queue', None)
+    classic_q = getattr(host, 'acl_packet_queue', None)
+    caps = {
+        'supports_le_read_suggested_dl': bool(supports(HCI_LE_READ_SUGGESTED_DEFAULT_DATA_LENGTH_COMMAND)),
+        'supports_le_write_suggested_dl': bool(supports(HCI_LE_WRITE_SUGGESTED_DEFAULT_DATA_LENGTH_COMMAND)),
+        'supports_le_set_data_length': bool(supports(HCI_LE_SET_DATA_LENGTH_COMMAND)),
+        'supports_le_read_max_dl': bool(supports(HCI_LE_READ_MAXIMUM_DATA_LENGTH_COMMAND)),
+        'le_acl_max_packet_size': getattr(le_q, 'max_packet_size', None) if le_q is not None else None,
+        'le_acl_max_in_flight': getattr(le_q, 'max_in_flight', None) if le_q is not None else None,
+        'le_acl_shared_with_classic': (le_q is classic_q) if (le_q is not None and classic_q is not None) else None,
+        'suggested_max_tx_octets_attr': getattr(host, 'suggested_max_tx_octets', None),
+        'suggested_max_tx_time_attr': getattr(host, 'suggested_max_tx_time', None),
+        'suggested_dl_now': None,
+        'max_dl_now': None,
+    }
+    send_sync = getattr(host, 'send_sync_command', None)
+    if callable(send_sync) and caps['supports_le_read_suggested_dl']:
+        try:
+            resp = await asyncio.wait_for(
+                send_sync(HCI_LE_Read_Suggested_Default_Data_Length_Command()), timeout=1.5
+            )
+            caps['suggested_dl_now'] = {
+                'tx_octets': getattr(resp, 'suggested_max_tx_octets', None),
+                'tx_time': getattr(resp, 'suggested_max_tx_time', None),
+            }
+        except Exception as e:
+            caps['suggested_dl_now'] = {'error': errstr(e)}
+    if callable(send_sync) and caps['supports_le_read_max_dl']:
+        try:
+            resp = await asyncio.wait_for(
+                send_sync(HCI_LE_Read_Maximum_Data_Length_Command()), timeout=1.5
+            )
+            caps['max_dl_now'] = {
+                'max_tx_octets': getattr(resp, 'supported_max_tx_octets', None),
+                'max_tx_time': getattr(resp, 'supported_max_tx_time', None),
+                'max_rx_octets': getattr(resp, 'supported_max_rx_octets', None),
+                'max_rx_time': getattr(resp, 'supported_max_rx_time', None),
+            }
+        except Exception as e:
+            caps['max_dl_now'] = {'error': errstr(e)}
+    return caps
+
+
 async def _optimize_le_link(conn, stats: dict) -> None:
     """Best-effort DLE (tx_time=2120 us), LE 2M PHY, and short conn interval.
 
@@ -525,6 +585,7 @@ async def _handle_sync_session(
     tx_mps_cap: int = 0,
     tx_drain_each: bool = False,
     tx_max_inflight: int = 0,
+    optimize_link: bool = False,
 ):
     t_chan_open = time.monotonic()
     conn = channel.connection
@@ -543,7 +604,9 @@ async def _handle_sync_session(
     q = _get_acl_queue(conn)
     orig_max_in_flight = getattr(q, 'max_in_flight', None) if q is not None else None
     orig_nocp = None
+    orig_send_hci = None
     nocp_state = {'t0': None, 'events': 0, 'packets': 0, 'first_15': [], 'last_ms': None}
+    tx_hci_state = {'dlen_hist': {}, 'max_in_flight_seen': 0}
     link_events = [{
         't_ms': 0.0,
         'event': 'init',
@@ -589,6 +652,30 @@ async def _handle_sync_session(
             return orig_nocp(event)
 
         host.on_hci_number_of_completed_packets_event = _wrapped_nocp
+    if host is not None and hasattr(host, 'send_hci_packet'):
+        orig_send_hci = host.send_hci_packet
+        my_handle = getattr(conn, 'handle', None)
+
+        def _wrapped_send_hci(packet):
+            if nocp_state['t0'] is not None and my_handle is not None:
+                if isinstance(packet, HCI_AclDataPacket) and getattr(packet, 'connection_handle', None) == my_handle:
+                    dlen_key = str(len(getattr(packet, 'data', b'') or b''))
+                    tx_hci_state['dlen_hist'][dlen_key] = tx_hci_state['dlen_hist'].get(dlen_key, 0) + 1
+                    cur_q = _get_acl_queue(conn)
+                    if cur_q is not None:
+                        in_fl = getattr(cur_q, '_in_flight', 0) or 0
+                        if in_fl > tx_hci_state['max_in_flight_seen']:
+                            tx_hci_state['max_in_flight_seen'] = int(in_fl)
+            ret = orig_send_hci(packet)
+            if nocp_state['t0'] is not None and my_handle is not None:
+                cur_q = _get_acl_queue(conn)
+                if cur_q is not None:
+                    in_fl = getattr(cur_q, '_in_flight', 0) or 0
+                    if in_fl > tx_hci_state['max_in_flight_seen']:
+                        tx_hci_state['max_in_flight_seen'] = int(in_fl)
+            return ret
+
+        host.send_hci_packet = _wrapped_send_hci
     try:
         if mode == 'secure':
             wait_end = time.monotonic() + 8.0
@@ -599,7 +686,9 @@ async def _handle_sync_session(
                 raise PermissionError('secure mode requires encrypted LE link')
 
         stats['encrypted'] = bool(getattr(conn, 'is_encrypted', False))
-        await _optimize_le_link(conn, stats)
+        stats['optimize_link'] = bool(optimize_link)
+        if optimize_link:
+            await _optimize_le_link(conn, stats)
         reader = _ChannelReader(channel)
 
         # 1. Authenticated HELLO exchange
@@ -634,7 +723,7 @@ async def _handle_sync_session(
         # 3. Send frame back to S24
         if tx_mps_cap > 0:
             channel.peer_mps = min(channel.peer_mps, int(tx_mps_cap))
-        elif q is not None:
+        elif optimize_link and q is not None:
             max_pkt = getattr(q, 'max_packet_size', 0) or 0
             if max_pkt > 4:
                 # Keep 4-byte L2CAP header + K-frame payload inside one ACL packet
@@ -687,6 +776,8 @@ async def _handle_sync_session(
         stats['total_transfer_ms'] = round((t_end - t_hs0) * 1000, 1)
         stats['ok'] = True
     finally:
+        if host is not None and orig_send_hci is not None:
+            host.send_hci_packet = orig_send_hci
         if host is not None and orig_nocp is not None:
             host.on_hci_number_of_completed_packets_event = orig_nocp
         for _evt, _cb in link_listeners:
@@ -695,6 +786,8 @@ async def _handle_sync_session(
             except Exception:
                 pass
         stats['acl_final'] = _acl_queue_snapshot(conn)
+        stats['acl_tx_dlen_hist'] = tx_hci_state['dlen_hist']
+        stats['max_in_flight_seen'] = tx_hci_state['max_in_flight_seen']
         stats['nocp_events'] = nocp_state['events']
         stats['nocp_packets'] = nocp_state['packets']
         stats['nocp_first_15'] = nocp_state['first_15']
@@ -724,6 +817,7 @@ async def run_on_device(
     tx_mps_cap: int = 0,
     tx_drain_each: bool = False,
     tx_max_inflight: int = 0,
+    optimize_link: bool = False,
 ) -> dict:
     """Advertise sync beacon, accept one L2CAP CoC session, exchange test_kb each way."""
     if mode not in ('secure', 'insecure'):
@@ -763,6 +857,7 @@ async def run_on_device(
         'error': None,
         'timestamp': int(time.time()),
     }
+    stats['host_caps'] = await _collect_host_caps(device)
 
     done = asyncio.Event()
     active_conn = None
@@ -787,6 +882,7 @@ async def run_on_device(
                 tx_mps_cap=tx_mps_cap,
                 tx_drain_each=tx_drain_each,
                 tx_max_inflight=tx_max_inflight,
+                optimize_link=optimize_link,
             )
             log.success(
                 f'[SyncBLE] Exchange OK ({mode}): rx={stats["rx_bytes"]}B '
@@ -937,10 +1033,33 @@ async def run_sync_once(
     tx_mps_cap: int = 0,
     tx_drain_each: bool = False,
     tx_max_inflight: int = 0,
+    optimize_link: bool = False,
+    debug_log_path: Optional[str] = None,
 ) -> int:
     """Standalone one-shot mode: cooperatively pause achar.sh, open /dev/stpbt, run one sync window, release radio."""
     if process_start_t is None:
         process_start_t = time.monotonic()
+
+    debug_handler = None
+    bumble_host_logger = None
+    orig_host_level = None
+    orig_host_propagate = None
+    if debug_log_path or os.environ.get('KINDLE_HID_DEBUG') == 'hci':
+        target_log = debug_log_path or '/tmp/kindle_sync_bumble_debug.log'
+        try:
+            os.makedirs(os.path.dirname(target_log) or '.', exist_ok=True)
+            bumble_host_logger = logging.getLogger('bumble.host')
+            orig_host_level = bumble_host_logger.level
+            orig_host_propagate = bumble_host_logger.propagate
+            debug_handler = logging.FileHandler(target_log, mode='w', encoding='utf-8')
+            debug_handler.setLevel(logging.DEBUG)
+            debug_handler.setFormatter(logging.Formatter('%(asctime)s.%(msecs)03d %(levelname)s %(name)s: %(message)s', datefmt='%H:%M:%S'))
+            bumble_host_logger.setLevel(logging.DEBUG)
+            bumble_host_logger.addHandler(debug_handler)
+            bumble_host_logger.propagate = False
+        except OSError as e:
+            log.warning(f'[SyncBLE] Could not open debug log {target_log}: {e}')
+            debug_handler = None
 
     loop = asyncio.get_running_loop()
     stop_event = asyncio.Event()
@@ -994,6 +1113,7 @@ async def run_sync_once(
                 tx_mps_cap=tx_mps_cap,
                 tx_drain_each=tx_drain_each,
                 tx_max_inflight=tx_max_inflight,
+                optimize_link=optimize_link,
             )
     except Exception as e:
         stats['error'] = errstr(e)
@@ -1008,6 +1128,16 @@ async def run_sync_once(
                 log.warning(f'[SyncBLE] Transport close error: {errstr(e)}')
             chip().on_transport_close()
         release_achar_pause(created_pausa)
+        if debug_handler is not None and bumble_host_logger is not None:
+            try:
+                bumble_host_logger.removeHandler(debug_handler)
+                debug_handler.close()
+                if orig_host_level is not None:
+                    bumble_host_logger.setLevel(orig_host_level)
+                if orig_host_propagate is not None:
+                    bumble_host_logger.propagate = orig_host_propagate
+            except Exception:
+                pass
 
     payload = json.dumps(stats, sort_keys=True)
     if stats_json_path:

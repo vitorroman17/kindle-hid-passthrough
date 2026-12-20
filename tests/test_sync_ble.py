@@ -41,6 +41,13 @@ def _ensure_bumble_stubs():
     hci.Address = _Dummy
     hci.OwnAddressType = _Dummy
     hci.Phy = types.SimpleNamespace(LE_1M=1, LE_2M=2, LE_CODED=3)
+    hci.HCI_AclDataPacket = _Dummy
+    hci.HCI_LE_READ_MAXIMUM_DATA_LENGTH_COMMAND = 0x202F
+    hci.HCI_LE_READ_SUGGESTED_DEFAULT_DATA_LENGTH_COMMAND = 0x2023
+    hci.HCI_LE_SET_DATA_LENGTH_COMMAND = 0x2022
+    hci.HCI_LE_WRITE_SUGGESTED_DEFAULT_DATA_LENGTH_COMMAND = 0x2024
+    hci.HCI_LE_Read_Maximum_Data_Length_Command = _Dummy
+    hci.HCI_LE_Read_Suggested_Default_Data_Length_Command = _Dummy
     hci.HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST_COMMAND = 0
     hci.LeFeatureMask = types.SimpleNamespace(LL_PRIVACY=0)
     keys.JsonKeyStore = _Dummy

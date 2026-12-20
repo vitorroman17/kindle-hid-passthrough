@@ -226,6 +226,10 @@ def main():
                         help='Drain L2CAP and ACL queues after each TX chunk')
     parser.add_argument('--sync-tx-max-inflight', type=int, default=0,
                         help='Optional cap on ACL max_in_flight during sync TX (0 = no cap)')
+    parser.add_argument('--sync-optimize-link', action='store_true',
+                        help='Opt-in DLE 251/2120us, LE 2M PHY, short interval and MPS alignment')
+    parser.add_argument('--sync-debug-log', type=str, default=None,
+                        help='Optional path to write bumble.host DEBUG log during sync-once')
 
     args = parser.parse_args()
 
@@ -273,6 +277,8 @@ def main():
             tx_mps_cap=args.sync_tx_mps_cap,
             tx_drain_each=args.sync_tx_drain_each,
             tx_max_inflight=args.sync_tx_max_inflight,
+            optimize_link=args.sync_optimize_link,
+            debug_log_path=args.sync_debug_log,
         ))
         sys.exit(rc)
 
