@@ -272,6 +272,7 @@ def test_acl_queue_snapshot_and_drain():
         def __init__(self):
             self.max_packet_size = 251
             self.max_in_flight = 8
+            self._in_flight = 2
             self.queued = 3
             self.completed = 1
             self._packets = [('p1', 10), ('p2', 99)]
@@ -287,18 +288,25 @@ def test_acl_queue_snapshot_and_drain():
         def __init__(self, q):
             self.acl_packet_queue = q
 
+        def get_data_packet_queue(self, handle):
+            return self.acl_packet_queue if handle == 10 else None
+
     q = FakeQueue()
+    # Mirror Bumble 0.0.226: device.Connection exposes .device.host, NOT .acl_packet_queue
     conn = types.SimpleNamespace(
-        handle=10, acl_packet_queue=q, host=FakeHost(q), is_disconnected=False
+        handle=10,
+        device=types.SimpleNamespace(host=FakeHost(q)),
+        is_disconnected=False,
     )
     snap = sync_ble._acl_queue_snapshot(conn)
     assert snap == {
         'handle': 10,
         'max_packet_size': 251,
         'max_in_flight': 8,
+        'global_in_flight': 2,
+        'in_flight': 1,
         'queued': 3,
         'completed': 1,
-        'in_flight': 1,
         'pending': 1,
         'shared_with_classic': True,
     }

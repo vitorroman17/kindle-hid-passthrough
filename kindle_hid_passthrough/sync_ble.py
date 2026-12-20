@@ -352,9 +352,42 @@ class _ChannelReader:
         return out
 
 
+def _get_host(conn):
+    """Return the Bumble Host for a device.Connection or mock."""
+    device = getattr(conn, 'device', None)
+    host = getattr(device, 'host', None) if device is not None else None
+    if host is not None:
+        return host
+    return getattr(conn, 'host', None)
+
+
+def _get_acl_queue(conn):
+    """Return Bumble's DataPacketQueue for a device.Connection or mock.
+
+    In Bumble 0.0.226 the queue lives on host.Connection (reachable via
+    device.host.get_data_packet_queue(handle)), not on device.Connection.
+    """
+    handle = getattr(conn, 'handle', None)
+    host = _get_host(conn)
+    if host is not None and handle is not None:
+        getter = getattr(host, 'get_data_packet_queue', None)
+        if callable(getter):
+            q = getter(handle)
+            if q is not None:
+                return q
+        conns = getattr(host, 'connections', None)
+        if isinstance(conns, dict):
+            hconn = conns.get(handle)
+            if hconn is not None:
+                q = getattr(hconn, 'acl_packet_queue', None)
+                if q is not None:
+                    return q
+    return getattr(conn, 'acl_packet_queue', None)
+
+
 def _acl_queue_snapshot(conn) -> Optional[dict]:
     """Defensive snapshot of Bumble's DataPacketQueue for a connection."""
-    q = getattr(conn, 'acl_packet_queue', None)
+    q = _get_acl_queue(conn)
     if q is None:
         return None
     handle = getattr(conn, 'handle', None)
@@ -367,7 +400,7 @@ def _acl_queue_snapshot(conn) -> Optional[dict]:
             pending = sum(1 for item in packets if len(item) >= 2 and item[1] == handle)
         except Exception:
             pending = -1
-    host = getattr(conn, 'host', None)
+    host = _get_host(conn)
     shared_with_classic = (
         (q is getattr(host, 'acl_packet_queue', None))
         if host is not None
@@ -377,9 +410,10 @@ def _acl_queue_snapshot(conn) -> Optional[dict]:
         'handle': handle,
         'max_packet_size': getattr(q, 'max_packet_size', None),
         'max_in_flight': getattr(q, 'max_in_flight', None),
+        'global_in_flight': getattr(q, '_in_flight', None),
+        'in_flight': getattr(state, 'in_flight', 0) if state is not None else 0,
         'queued': getattr(q, 'queued', None),
         'completed': getattr(q, 'completed', None),
-        'in_flight': getattr(state, 'in_flight', 0) if state is not None else 0,
         'pending': pending,
         'shared_with_classic': shared_with_classic,
     }
@@ -391,7 +425,7 @@ async def _drain_acl_queue(conn, timeout: float = 20.0) -> None:
     Avoids Bumble DataPacketQueue.drain()'s Event.set()/clear() race and
     exits promptly if the connection disconnects.
     """
-    q = getattr(conn, 'acl_packet_queue', None)
+    q = _get_acl_queue(conn)
     handle = getattr(conn, 'handle', None)
     if q is None or handle is None or not hasattr(q, 'drain'):
         return
@@ -470,8 +504,56 @@ async def _handle_sync_session(
     stats['tx_max_inflight'] = int(tx_max_inflight)
 
     orig_peer_mps = channel.peer_mps
-    q = getattr(conn, 'acl_packet_queue', None)
+    host = _get_host(conn)
+    q = _get_acl_queue(conn)
     orig_max_in_flight = getattr(q, 'max_in_flight', None) if q is not None else None
+    orig_nocp = None
+    nocp_state = {'t0': None, 'events': 0, 'packets': 0, 'first_15': [], 'last_ms': None}
+    link_events = [{
+        't_ms': 0.0,
+        'event': 'init',
+        'parameters': str(getattr(conn, 'parameters', None)),
+        'data_length': str(getattr(conn, 'data_length', None)),
+        'phy': str(getattr(conn, 'phy', None)),
+    }]
+    link_listeners = []
+
+    def _add_link_listener(evt_name):
+        def _cb():
+            link_events.append({
+                't_ms': round((time.monotonic() - t_chan_open) * 1000, 1),
+                'event': evt_name,
+                'parameters': str(getattr(conn, 'parameters', None)),
+                'data_length': str(getattr(conn, 'data_length', None)),
+                'phy': str(getattr(conn, 'phy', None)),
+            })
+        if hasattr(conn, 'on') and hasattr(conn, 'remove_listener'):
+            conn.on(evt_name, _cb)
+            link_listeners.append((evt_name, _cb))
+
+    for _evt in ('connection_parameters_update', 'connection_data_length_change', 'connection_phy_update'):
+        _add_link_listener(_evt)
+
+    if host is not None and hasattr(host, 'on_hci_number_of_completed_packets_event'):
+        orig_nocp = host.on_hci_number_of_completed_packets_event
+        my_handle = getattr(conn, 'handle', None)
+
+        def _wrapped_nocp(event):
+            t_start = nocp_state['t0']
+            if t_start is not None and my_handle is not None:
+                handles = getattr(event, 'connection_handles', ()) or ()
+                counts = getattr(event, 'num_completed_packets', ()) or ()
+                for h, c in zip(handles, counts):
+                    if h == my_handle:
+                        dt_ms = round((time.monotonic() - t_start) * 1000, 1)
+                        nocp_state['events'] += 1
+                        nocp_state['packets'] += int(c)
+                        nocp_state['last_ms'] = dt_ms
+                        if len(nocp_state['first_15']) < 15:
+                            nocp_state['first_15'].append([dt_ms, int(c)])
+            return orig_nocp(event)
+
+        host.on_hci_number_of_completed_packets_event = _wrapped_nocp
     try:
         if mode == 'secure':
             wait_end = time.monotonic() + 8.0
@@ -528,6 +610,7 @@ async def _handle_sync_session(
         stats['tx_sha256'] = hashlib.sha256(tx_payload).hexdigest()
 
         t_tx0 = time.monotonic()
+        nocp_state['t0'] = t_tx0
         if tx_drain_each:
             await _write_chunked(
                 channel,
@@ -537,6 +620,7 @@ async def _handle_sync_session(
                 drain_each=True,
                 drain_timeout=20.0,
             )
+            stats['acl_after_write'] = _acl_queue_snapshot(conn)
             stats['tx_queue_ms'] = None
             stats['tx_drain_ms'] = round((time.monotonic() - t_tx0) * 1000, 1)
         else:
@@ -545,6 +629,7 @@ async def _handle_sync_session(
                 channel.write(tx_frame[offset:offset + step])
             await channel.drain()
             t_q1 = time.monotonic()
+            stats['acl_after_write'] = _acl_queue_snapshot(conn)
             stats['tx_queue_ms'] = round((t_q1 - t_tx0) * 1000, 1)
             await _drain_acl_queue(conn, timeout=20.0)
             stats['tx_drain_ms'] = round((time.monotonic() - t_q1) * 1000, 1)
@@ -561,7 +646,19 @@ async def _handle_sync_session(
         stats['total_transfer_ms'] = round((t_end - t_hs0) * 1000, 1)
         stats['ok'] = True
     finally:
+        if host is not None and orig_nocp is not None:
+            host.on_hci_number_of_completed_packets_event = orig_nocp
+        for _evt, _cb in link_listeners:
+            try:
+                conn.remove_listener(_evt, _cb)
+            except Exception:
+                pass
         stats['acl_final'] = _acl_queue_snapshot(conn)
+        stats['nocp_events'] = nocp_state['events']
+        stats['nocp_packets'] = nocp_state['packets']
+        stats['nocp_first_15'] = nocp_state['first_15']
+        stats['nocp_last_ms'] = nocp_state['last_ms']
+        stats['link_events'] = link_events
         stats['tx_credits_final'] = getattr(channel, 'credits', None)
         out_q = getattr(channel, 'out_queue', None)
         stats['tx_out_queue_final'] = len(out_q) if out_q is not None else None
