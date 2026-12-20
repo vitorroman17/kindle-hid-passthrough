@@ -618,12 +618,13 @@ async def _handle_sync_session(
 
     def _add_link_listener(evt_name):
         def _cb(*_args):
+            phy_val = str(_args[0]) if _args else str(getattr(conn, 'phy', None))
             link_events.append({
                 't_ms': round((time.monotonic() - t_chan_open) * 1000, 1),
                 'event': evt_name,
                 'parameters': str(getattr(conn, 'parameters', None)),
                 'data_length': str(getattr(conn, 'data_length', None)),
-                'phy': str(getattr(conn, 'phy', None)),
+                'phy': phy_val,
             })
         if hasattr(conn, 'on') and hasattr(conn, 'remove_listener'):
             conn.on(evt_name, _cb)
@@ -677,6 +678,10 @@ async def _handle_sync_session(
 
         host.send_hci_packet = _wrapped_send_hci
     try:
+        # Attach sink immediately so early peer SDUs (e.g. HELLO) arriving
+        # during encryption or DLE/PHY/interval negotiation are buffered.
+        reader = _ChannelReader(channel)
+
         if mode == 'secure':
             wait_end = time.monotonic() + 8.0
             while not getattr(conn, 'is_encrypted', False) and time.monotonic() < wait_end:
@@ -689,7 +694,6 @@ async def _handle_sync_session(
         stats['optimize_link'] = bool(optimize_link)
         if optimize_link:
             await _optimize_le_link(conn, stats)
-        reader = _ChannelReader(channel)
 
         # 1. Authenticated HELLO exchange
         t_hs0 = time.monotonic()

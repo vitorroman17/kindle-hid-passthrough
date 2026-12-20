@@ -395,3 +395,77 @@ def test_optimize_le_link_best_effort():
     assert stats['dle_set'] == 'ok'
     assert 'unsupported' in stats['phy_set']
     assert 'rejected' in stats['conn_param_req']
+
+
+def test_session_attaches_reader_before_optimize_link():
+    import asyncio
+
+    order = []
+
+    class FakeConn:
+        peer_address = 'AA:BB:CC:DD:EE:FF'
+        is_encrypted = False
+        is_disconnected = False
+        handle = 1
+
+    class FakeChannel:
+        def __init__(self):
+            self.connection = FakeConn()
+            self.peer_mtu = 65535
+            self.peer_mps = 251
+            self.credits = 65535
+            self.sink = None
+            self.out_queue = []
+            self.out_sdu = None
+
+        def on(self, _evt, _cb):
+            pass
+
+        def write(self, _data):
+            pass
+
+        async def drain(self):
+            pass
+
+    ch = FakeChannel()
+    peer_nonce = os.urandom(8)
+    peer_hello = sync_ble.build_hello(TEST_KEY, 0x01, peer_nonce, timestamp=1700000000)
+
+    async def fake_optimize(_conn, _stats):
+        # Sink must already be attached before _optimize_le_link runs!
+        assert ch.sink is not None
+        order.append('optimize_with_sink')
+        ch.sink(peer_hello)
+
+    stats = {}
+
+    # Full run with 0-byte test frame + ACK injected right after HELLO
+    async def run_full():
+        orig_write = ch.write
+
+        def fake_write(data):
+            orig_write(data)
+            # After Kindle sends HELLO (32B), peer sends 0-byte frame header+mac
+            if len(data) == 32:
+                frame = sync_ble.encode_frame(TEST_KEY, b'\x00' * 8, sync_ble.FRAME_TYPE_TEST, b'')
+                ch.sink(frame)
+
+        ch.write = fake_write
+        # Patch os.urandom to deterministic nonce and intercept read_exact for ACK
+        with mock.patch.object(sync_ble, '_optimize_le_link', side_effect=fake_optimize), \
+                mock.patch.object(sync_ble.os, 'urandom', return_value=b'\x00' * 8):
+            orig_read = sync_ble._ChannelReader.read_exact
+
+            async def fake_read(self, n, timeout=15.0):
+                if n == 1:
+                    return sync_ble.ACK_BYTE
+                return await orig_read(self, n, timeout=timeout)
+
+            with mock.patch.object(sync_ble._ChannelReader, 'read_exact', fake_read):
+                await sync_ble._handle_sync_session(
+                    ch, TEST_KEY, 'insecure', 0x01, 0, set(), 0.0, 0.0, stats, optimize_link=True
+                )
+
+    asyncio.run(run_full())
+    assert order == ['optimize_with_sink']
+    assert stats['ok'] is True
