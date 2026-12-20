@@ -30,12 +30,9 @@ import threading
 import time
 from typing import Optional
 
-from bumble.hci import (
-    Address,
-    HCI_LE_Set_Advertising_Data_Command,
-    HCI_LE_Set_Advertising_Enable_Command,
-    HCI_LE_Set_Advertising_Parameters_Command,
-)
+from bumble.core import BT_LE_TRANSPORT
+from bumble.device import AdvertisingType
+from bumble.hci import OwnAddressType
 from bumble.keys import JsonKeyStore
 from bumble.l2cap import LeCreditBasedChannelSpec
 from bumble.pairing import PairingConfig, PairingDelegate
@@ -499,7 +496,7 @@ async def run_on_device(
 
     def on_le_conn(conn):
         nonlocal active_conn, t_conn
-        if getattr(conn, 'transport', None) == 1:  # BT_LE_TRANSPORT
+        if getattr(conn, 'transport', None) == BT_LE_TRANSPORT:
             active_conn = conn
             t_conn = time.monotonic()
             log.info(f'[SyncBLE] LE connection from {conn.peer_address}')
@@ -537,26 +534,13 @@ async def run_on_device(
     device.on('connection', on_le_conn)
     advertising = False
     try:
-        await device.host.send_command(
-            HCI_LE_Set_Advertising_Parameters_Command(
-                advertising_interval_min=160,
-                advertising_interval_max=160,
-                advertising_type=ADV_IND,
-                own_address_type=OWN_ADDRESS_PUBLIC,
-                peer_address_type=0,
-                peer_address=Address.ANY,
-                advertising_channel_map=ALL_CHANNELS,
-                advertising_filter_policy=0,
-            ),
-            check_result=True,
-        )
-        await device.host.send_command(
-            HCI_LE_Set_Advertising_Data_Command(advertising_data=ad_data),
-            check_result=True,
-        )
-        await device.host.send_command(
-            HCI_LE_Set_Advertising_Enable_Command(advertising_enable=1),
-            check_result=True,
+        await device.start_advertising(
+            advertising_type=AdvertisingType.UNDIRECTED_CONNECTABLE_SCANNABLE,
+            own_address_type=OwnAddressType.PUBLIC,
+            auto_restart=False,
+            advertising_data=ad_data,
+            advertising_interval_min=100,
+            advertising_interval_max=100,
         )
         advertising = True
         t_adv_start = time.monotonic()
@@ -595,13 +579,7 @@ async def run_on_device(
         device.remove_listener('connection', on_le_conn)
         if advertising:
             try:
-                await asyncio.wait_for(
-                    device.host.send_command(
-                        HCI_LE_Set_Advertising_Enable_Command(advertising_enable=0),
-                        check_result=False,
-                    ),
-                    timeout=2.0,
-                )
+                await asyncio.wait_for(device.stop_advertising(), timeout=2.0)
             except Exception as e:
                 log.warning(f'[SyncBLE] Could not disable advertising: {errstr(e)}')
         try:

@@ -19,6 +19,7 @@ def _ensure_bumble_stubs():
     if 'bumble' in sys.modules:
         return
     bumble = types.ModuleType('bumble')
+    core = types.ModuleType('bumble.core')
     hci = types.ModuleType('bumble.hci')
     keys = types.ModuleType('bumble.keys')
     l2cap = types.ModuleType('bumble.l2cap')
@@ -30,14 +31,15 @@ def _ensure_bumble_stubs():
     class _Dummy:
         ANY = b'\x00' * 6
         NO_OUTPUT_NO_INPUT = 3
+        PUBLIC = 0
+        UNDIRECTED_CONNECTABLE_SCANNABLE = 0
         def __init__(self, *a, **kw):
             self.args = a
             self.kwargs = kw
 
+    core.BT_LE_TRANSPORT = 1
     hci.Address = _Dummy
-    hci.HCI_LE_Set_Advertising_Data_Command = _Dummy
-    hci.HCI_LE_Set_Advertising_Enable_Command = _Dummy
-    hci.HCI_LE_Set_Advertising_Parameters_Command = _Dummy
+    hci.OwnAddressType = _Dummy
     hci.HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST_COMMAND = 0
     hci.LeFeatureMask = types.SimpleNamespace(LL_PRIVACY=0)
     keys.JsonKeyStore = _Dummy
@@ -50,8 +52,10 @@ def _ensure_bumble_stubs():
     transport_common.StreamPacketSource = _Dummy
     transport_common.Transport = _Dummy
     device_mod.Device = _Dummy
+    device_mod.AdvertisingType = _Dummy
 
     sys.modules['bumble'] = bumble
+    sys.modules['bumble.core'] = core
     sys.modules['bumble.hci'] = hci
     sys.modules['bumble.keys'] = keys
     sys.modules['bumble.l2cap'] = l2cap
