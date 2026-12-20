@@ -32,7 +32,7 @@ from typing import Optional
 
 from bumble.core import BT_LE_TRANSPORT
 from bumble.device import AdvertisingType
-from bumble.hci import OwnAddressType
+from bumble.hci import OwnAddressType, Phy
 from bumble.keys import JsonKeyStore
 from bumble.l2cap import LeCreditBasedChannelSpec
 from bumble.pairing import PairingConfig, PairingDelegate
@@ -456,6 +456,41 @@ async def _drain_acl_queue(conn, timeout: float = 20.0) -> None:
             await asyncio.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
 
 
+async def _optimize_le_link(conn, stats: dict) -> None:
+    """Best-effort DLE (tx_time=2120 us), LE 2M PHY, and short conn interval.
+
+    On Kindle PW6 (MediaTek Bellatrix4), max_tx_time otherwise stays stuck at
+    328 us (27-octet LL PDUs), throttling Kindle->peer TX to ~0.8 KB/s.
+    """
+    set_dl = getattr(conn, 'set_data_length', None)
+    if callable(set_dl):
+        try:
+            await asyncio.wait_for(set_dl(251, 2120), timeout=1.5)
+            stats['dle_set'] = 'ok'
+        except Exception as e:
+            stats['dle_set'] = errstr(e)
+
+    set_phy = getattr(conn, 'set_phy', None)
+    if callable(set_phy):
+        try:
+            await asyncio.wait_for(
+                set_phy(tx_phys=[Phy.LE_2M], rx_phys=[Phy.LE_2M]), timeout=1.5
+            )
+            stats['phy_set'] = 'ok'
+        except Exception as e:
+            stats['phy_set'] = errstr(e)
+
+    upd = getattr(conn, 'update_parameters', None)
+    if callable(upd):
+        try:
+            await asyncio.wait_for(
+                upd(7.5, 15.0, 0, 5000.0, use_l2cap=True), timeout=1.5
+            )
+            stats['conn_param_req'] = 'ok'
+        except Exception as e:
+            stats['conn_param_req'] = errstr(e)
+
+
 async def _write_chunked(
     channel,
     data: bytes,
@@ -519,7 +554,7 @@ async def _handle_sync_session(
     link_listeners = []
 
     def _add_link_listener(evt_name):
-        def _cb():
+        def _cb(*_args):
             link_events.append({
                 't_ms': round((time.monotonic() - t_chan_open) * 1000, 1),
                 'event': evt_name,
@@ -564,6 +599,7 @@ async def _handle_sync_session(
                 raise PermissionError('secure mode requires encrypted LE link')
 
         stats['encrypted'] = bool(getattr(conn, 'is_encrypted', False))
+        await _optimize_le_link(conn, stats)
         reader = _ChannelReader(channel)
 
         # 1. Authenticated HELLO exchange
@@ -598,6 +634,11 @@ async def _handle_sync_session(
         # 3. Send frame back to S24
         if tx_mps_cap > 0:
             channel.peer_mps = min(channel.peer_mps, int(tx_mps_cap))
+        elif q is not None:
+            max_pkt = getattr(q, 'max_packet_size', 0) or 0
+            if max_pkt > 4:
+                # Keep 4-byte L2CAP header + K-frame payload inside one ACL packet
+                channel.peer_mps = min(channel.peer_mps, max_pkt - 4)
         stats['tx_mps_effective'] = channel.peer_mps
         if tx_max_inflight > 0 and q is not None and orig_max_in_flight is not None:
             q.max_in_flight = min(orig_max_in_flight, int(tx_max_inflight))
@@ -618,7 +659,7 @@ async def _handle_sync_session(
                 chunk_size=tx_chunk,
                 conn=conn,
                 drain_each=True,
-                drain_timeout=20.0,
+                drain_timeout=30.0,
             )
             stats['acl_after_write'] = _acl_queue_snapshot(conn)
             stats['tx_queue_ms'] = None
@@ -631,7 +672,7 @@ async def _handle_sync_session(
             t_q1 = time.monotonic()
             stats['acl_after_write'] = _acl_queue_snapshot(conn)
             stats['tx_queue_ms'] = round((t_q1 - t_tx0) * 1000, 1)
-            await _drain_acl_queue(conn, timeout=20.0)
+            await _drain_acl_queue(conn, timeout=30.0)
             stats['tx_drain_ms'] = round((time.monotonic() - t_q1) * 1000, 1)
         t_tx1 = time.monotonic()
         tx_ms = max((t_tx1 - t_tx0) * 1000, 0.1)

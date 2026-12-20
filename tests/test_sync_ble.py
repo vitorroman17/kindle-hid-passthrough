@@ -40,6 +40,7 @@ def _ensure_bumble_stubs():
     core.BT_LE_TRANSPORT = 1
     hci.Address = _Dummy
     hci.OwnAddressType = _Dummy
+    hci.Phy = types.SimpleNamespace(LE_1M=1, LE_2M=2, LE_CODED=3)
     hci.HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST_COMMAND = 0
     hci.LeFeatureMask = types.SimpleNamespace(LL_PRIVACY=0)
     keys.JsonKeyStore = _Dummy
@@ -358,3 +359,32 @@ def test_write_chunked_drain_each():
         ('w', 452), ('cd', 0),
         ('cd', 0),
     ]
+
+
+def test_optimize_le_link_best_effort():
+    import asyncio
+
+    calls = []
+
+    class FakeConn:
+        async def set_data_length(self, octets, tx_time):
+            calls.append(('dle', octets, tx_time))
+
+        async def set_phy(self, tx_phys=None, rx_phys=None):
+            calls.append(('phy', tx_phys, rx_phys))
+            raise RuntimeError('unsupported')
+
+        async def update_parameters(self, cmin, cmax, lat, timeout, use_l2cap=False):
+            calls.append(('upd', cmin, cmax, lat, timeout, use_l2cap))
+            raise RuntimeError('rejected')
+
+    stats = {}
+    asyncio.run(sync_ble._optimize_le_link(FakeConn(), stats))
+    assert calls == [
+        ('dle', 251, 2120),
+        ('phy', [2], [2]),
+        ('upd', 7.5, 15.0, 0, 5000.0, True),
+    ]
+    assert stats['dle_set'] == 'ok'
+    assert 'unsupported' in stats['phy_set']
+    assert 'rejected' in stats['conn_param_req']
