@@ -108,6 +108,7 @@ class BLEMixin:
                     continue
 
                 await self._sync_idle.wait()
+                await self._first_page_done.wait()
                 known = await self._seed_accept_list(missing)
 
                 matched_dev = None

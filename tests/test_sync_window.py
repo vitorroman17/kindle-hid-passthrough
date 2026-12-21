@@ -80,6 +80,8 @@ def ble_host():
     h._radio_lock = asyncio.Lock()
     h._sync_idle = asyncio.Event()
     h._sync_idle.set()
+    h._first_page_done = asyncio.Event()
+    h._first_page_done.set()
     return h
 
 

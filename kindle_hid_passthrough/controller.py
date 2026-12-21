@@ -486,9 +486,16 @@ class DaemonController:
 
     async def _do_connect(self, address, protocol):
         async with self._op_lock:
+            host = self.daemon.host
+            if host is not None and not self.daemon._suspended \
+                    and host.is_connecting_or_connected(address):
+                logger.info(f"Already connecting to {address}, ignoring")
+                return
             try:
                 await self.daemon.suspend()
                 config.add_device(address, protocol)
+                if protocol in (Protocol.CLASSIC, Protocol.CLASSIC_AUDIO):
+                    self.daemon.connect_first = address
                 await self._resume_if_enabled()
             except Exception as e:
                 logger.error(f"Connect failed: {errstr(e)}")

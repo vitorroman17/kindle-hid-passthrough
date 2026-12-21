@@ -513,7 +513,8 @@ class ClassicMixin:
 
     async def _classic_active_connect_loop(self):
         """Actively page configured Classic devices lacking a session."""
-        await asyncio.sleep(self.ACTIVE_DELAY)
+        if self._first_page_done.is_set():
+            await asyncio.sleep(self.ACTIVE_DELAY)
 
         attempt = 0
         retry_interval = self.ACTIVE_RETRY_INTERVAL
@@ -521,7 +522,10 @@ class ClassicMixin:
             attempt += 1
             await self._sync_idle.wait()
             addresses = [d.address for d in self.classic_devices if d.address != '*']
+            addresses.sort(key=lambda a: normalize_addr(a) != self.connect_first)
             for addr in addresses:
+                if normalize_addr(addr) != self.connect_first:
+                    self._first_page_done.set()
                 if normalize_addr(addr) in self.sessions:
                     continue
 
@@ -576,6 +580,8 @@ class ClassicMixin:
                     except (asyncio.CancelledError, Exception):
                         pass
                     self._radio_lock.release()
+
+            self._first_page_done.set()
 
             # Page scan catches powered-on devices instantly; active paging is
             # the fallback, so with live links yield the radio to them and wifi.

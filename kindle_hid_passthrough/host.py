@@ -264,6 +264,10 @@ class HIDHost(ClassicMixin, BLEMixin):
         self.first_session_timeout = self.FIRST_SESSION_TIMEOUT
         self.had_session = False
         self.ready = False
+        # Address the user just asked for: paged first, alone on the radio.
+        self.connect_first = None
+        self._first_page_done = asyncio.Event()
+        self._first_page_done.set()
         self._sync_stop = None
         # Cleared for the length of a sync window; the connect loops wait on it.
         self._sync_idle = asyncio.Event()
@@ -890,6 +894,17 @@ class HIDHost(ClassicMixin, BLEMixin):
     @property
     def sync_active(self) -> bool:
         return not self._sync_idle.is_set()
+
+    def request_first(self, address: str):
+        """Page this device before anything else. Call before run()."""
+        self.connect_first = normalize_addr(address)
+        self._first_page_done.clear()
+
+    def is_connecting_or_connected(self, address: str) -> bool:
+        addr = normalize_addr(address)
+        if addr in self.sessions:
+            return True
+        return addr == self.connect_first and not self._first_page_done.is_set()
 
     async def _abort_sync_window(self):
         """End a running sync window before the transport goes away."""

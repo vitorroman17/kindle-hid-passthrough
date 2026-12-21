@@ -38,6 +38,8 @@ class HIDDaemon:
         self._resume_event = asyncio.Event()
         self._paired_host = None
         self._first_session_timeout = HIDHost.FIRST_SESSION_TIMEOUT
+        # Classic address the next host pages first, then forgotten.
+        self.connect_first = None
         # Set in main(): called with True/False as a pointer device connects/leaves.
         self.on_pointer_change = None
 
@@ -193,6 +195,9 @@ class HIDDaemon:
                     self.host = HIDHost()
                     self.host.on_pointer_change = self.on_pointer_change
                     self.host.first_session_timeout = self._first_session_timeout
+                    if self.connect_first:
+                        self.host.request_first(self.connect_first)
+                        self.connect_first = None
                     self._host_task = asyncio.create_task(
                         self.host.run()
                     )
