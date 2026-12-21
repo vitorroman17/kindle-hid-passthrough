@@ -228,8 +228,13 @@ def main():
                         help='Optional cap on ACL max_in_flight during sync TX (0 = no cap)')
     parser.add_argument('--sync-optimize-link', action='store_true',
                         help='Opt-in DLE 251/2120us, LE 2M PHY, short interval and MPS alignment')
-    parser.add_argument('--sync-conn-interval-max', type=float, default=15.0,
+    parser.add_argument('--sync-conn-interval-max', type=float, default=7.5,
                         help='Max LE connection interval (ms) requested when --sync-optimize-link is enabled')
+    parser.add_argument('--sync-mailbox', action='store_true',
+                        help='Exchange mailbox JSON files in saida/entrada instead of random test payload')
+    parser.add_argument('--sync-mailbox-dir', type=str,
+                        default='/mnt/us/koreader/settings/caixa-postal',
+                        help='Base mailbox directory containing saida/ and entrada/')
     parser.add_argument('--sync-debug-log', type=str, default=None,
                         help='Optional path to write bumble.host DEBUG log during sync-once')
 
@@ -282,6 +287,8 @@ def main():
             optimize_link=args.sync_optimize_link,
             debug_log_path=args.sync_debug_log,
             conn_interval_max=args.sync_conn_interval_max,
+            mailbox=args.sync_mailbox,
+            mailbox_dir=args.sync_mailbox_dir,
         ))
         sys.exit(rc)
 

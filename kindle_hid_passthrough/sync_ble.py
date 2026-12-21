@@ -60,6 +60,7 @@ TYPE_SYNC = 0x20
 DEFAULT_PSM = 0x0080
 FLAG_SECURE = 0x00
 FLAG_INSECURE = 0x01
+FLAG_MAILBOX = 0x02
 
 ADV_IND = 0x00
 OWN_ADDRESS_PUBLIC = 0x00
@@ -68,6 +69,7 @@ ALL_CHANNELS = 0x07
 HELLO_MAGIC = b'VRSY'
 HELLO_LEN = 32
 FRAME_TYPE_TEST = 0x01
+FRAME_TYPE_MAILBOX = 0x02
 FRAME_HEADER_LEN = 5
 FRAME_MAC_LEN = 16
 ACK_BYTE = b'\x06'
@@ -75,6 +77,7 @@ ACK_BYTE = b'\x06'
 DEFAULT_KEY_PATH = '/mnt/us/koreader/plugins/achar.koplugin/chave.hex'
 DEFAULT_KEYS_FILE = '/mnt/us/koreader/settings/caixa-postal/ble_sync_keys.json'
 DEFAULT_COUNTER_FILE = '/mnt/us/koreader/settings/caixa-postal/ble_sync_counter'
+DEFAULT_MAILBOX_DIR = '/mnt/us/koreader/settings/caixa-postal'
 ACHAR_PAUSA_PATH = '/tmp/achar_pausa'
 ACHAR_SH_PATH = '/mnt/us/koreader/plugins/achar.koplugin/achar.sh'
 MAX_FRAME_BYTES = 16 * 1024 * 1024
@@ -317,11 +320,79 @@ class _JustWorksDelegate(PairingDelegate):
         log.info(f'[SyncBLE] Display PIN: {number:0{digits}}')
 
 
-def create_sync_pairing_config(_conn=None) -> PairingConfig:
+def _is_safe_mailbox_name(name: str) -> bool:
+    if not isinstance(name, str) or not name or not name.endswith('.json'):
+        return False
+    if name != os.path.basename(name):
+        return False
+    if '/' in name or '\\' in name or '..' in name or name.startswith('.'):
+        return False
+    return True
+
+
+def collect_mailbox_outbox(mailbox_dir: str = DEFAULT_MAILBOX_DIR) -> tuple[bytes, list[str]]:
+    """Collect *.json files from <mailbox_dir>/saida into a single UTF-8 JSON envelope."""
+    outbox = os.path.join(mailbox_dir, 'saida')
+    files_payload = []
+    sent_paths = []
+    if os.path.isdir(outbox):
+        for name in sorted(os.listdir(outbox)):
+            if not _is_safe_mailbox_name(name):
+                continue
+            path = os.path.join(outbox, name)
+            if not os.path.isfile(path):
+                continue
+            with open(path, 'r', encoding='utf-8') as f:
+                content = f.read()
+            files_payload.append({'name': name, 'content': content})
+            sent_paths.append(path)
+    envelope = json.dumps({'v': 1, 'files': files_payload}, ensure_ascii=False).encode('utf-8')
+    return envelope, sent_paths
+
+
+def deliver_mailbox_inbox(mailbox_dir: str, payload_bytes: bytes) -> list[str]:
+    """Validate mailbox envelope JSON and atomically write each *.json into <mailbox_dir>/entrada."""
+    inbox = os.path.join(mailbox_dir, 'entrada')
+    os.makedirs(inbox, exist_ok=True)
+    data = json.loads(payload_bytes.decode('utf-8'))
+    if not isinstance(data, dict) or data.get('v') != 1 or not isinstance(data.get('files'), list):
+        raise ValueError('invalid mailbox envelope')
+    written = []
+    for entry in data['files']:
+        if not isinstance(entry, dict):
+            raise ValueError('invalid mailbox file entry')
+        name = entry.get('name', '')
+        content = entry.get('content')
+        if not _is_safe_mailbox_name(name) or not isinstance(content, str):
+            raise ValueError(f'unsafe or invalid mailbox entry: {name!r}')
+        tmp_path = os.path.join(inbox, f'.{name}.tmp')
+        dst_path = os.path.join(inbox, name)
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, dst_path)
+        written.append(name)
+    return written
+
+
+def clear_sent_outbox(sent_paths: list[str]) -> int:
+    """Remove outbox files only after remote ACK has been verified."""
+    removed = 0
+    for path in sent_paths:
+        try:
+            os.unlink(path)
+            removed += 1
+        except FileNotFoundError:
+            pass
+    return removed
+
+
+def create_sync_pairing_config(_conn=None, bonding: bool = True) -> PairingConfig:
     return PairingConfig(
         sc=True,
         mitm=False,
-        bonding=True,
+        bonding=bonding,
         delegate=_JustWorksDelegate(),
     )
 
@@ -516,7 +587,7 @@ async def _collect_host_caps(device) -> dict:
     return caps
 
 
-async def _optimize_le_link(conn, stats: dict, conn_interval_max: float = 15.0) -> None:
+async def _optimize_le_link(conn, stats: dict, conn_interval_max: float = 7.5) -> None:
     """Best-effort DLE (tx_time=2120 us), LE 2M PHY, and short conn interval.
 
     On Kindle PW6 (MediaTek Bellatrix4), max_tx_time otherwise stays stuck at
@@ -588,7 +659,9 @@ async def _handle_sync_session(
     tx_drain_each: bool = False,
     tx_max_inflight: int = 0,
     optimize_link: bool = False,
-    conn_interval_max: float = 15.0,
+    conn_interval_max: float = 7.5,
+    mailbox: bool = False,
+    mailbox_dir: str = DEFAULT_MAILBOX_DIR,
 ):
     t_chan_open = time.monotonic()
     conn = channel.connection
@@ -715,11 +788,19 @@ async def _handle_sync_session(
         t_rx0 = time.monotonic()
         header = await reader.read_exact(FRAME_HEADER_LEN, timeout=15.0)
         frame_type, payload_len = struct.unpack('>BI', header)
+        expected_type = FRAME_TYPE_MAILBOX if mailbox else FRAME_TYPE_TEST
+        if frame_type != expected_type:
+            raise ValueError(f'unexpected frame type: {frame_type} (expected {expected_type})')
         if payload_len > MAX_FRAME_BYTES:
             raise ValueError(f'frame too large: {payload_len}')
         rx_payload = await reader.read_exact(payload_len, timeout=30.0)
         rx_mac = await reader.read_exact(FRAME_MAC_LEN, timeout=10.0)
         verify_frame(key, my_nonce, frame_type, rx_payload, rx_mac)
+        if mailbox:
+            rx_files = deliver_mailbox_inbox(mailbox_dir, rx_payload)
+            stats['rx_files'] = len(rx_files)
+            stats['rx_file_names'] = rx_files
+            await _write_chunked(channel, ACK_BYTE, conn=conn, drain_timeout=10.0)
         t_rx1 = time.monotonic()
         rx_ms = max((t_rx1 - t_rx0) * 1000, 0.1)
         stats['rx_bytes'] = payload_len
@@ -741,8 +822,15 @@ async def _handle_sync_session(
         stats['acl_before'] = _acl_queue_snapshot(conn)
         stats['tx_credits_before'] = getattr(channel, 'credits', None)
 
-        tx_payload = os.urandom(max(0, int(test_kb)) * 1024)
-        tx_frame = encode_frame(key, peer_nonce, FRAME_TYPE_TEST, tx_payload)
+        sent_paths: list[str] = []
+        if mailbox:
+            tx_payload, sent_paths = collect_mailbox_outbox(mailbox_dir)
+            stats['tx_files'] = len(sent_paths)
+            stats['tx_file_names'] = [os.path.basename(p) for p in sent_paths]
+            tx_frame = encode_frame(key, peer_nonce, FRAME_TYPE_MAILBOX, tx_payload)
+        else:
+            tx_payload = os.urandom(max(0, int(test_kb)) * 1024)
+            tx_frame = encode_frame(key, peer_nonce, FRAME_TYPE_TEST, tx_payload)
         stats['tx_bytes'] = len(tx_payload)
         stats['tx_sha256'] = hashlib.sha256(tx_payload).hexdigest()
 
@@ -779,6 +867,8 @@ async def _handle_sync_session(
         ack = await reader.read_exact(1, timeout=10.0)
         if ack != ACK_BYTE:
             raise ValueError(f'unexpected ACK: {ack.hex()}')
+        if mailbox and sent_paths:
+            stats['tx_cleared'] = clear_sent_outbox(sent_paths)
         t_end = time.monotonic()
         stats['total_transfer_ms'] = round((t_end - t_hs0) * 1000, 1)
         stats['ok'] = True
@@ -825,13 +915,15 @@ async def run_on_device(
     tx_drain_each: bool = False,
     tx_max_inflight: int = 0,
     optimize_link: bool = False,
-    conn_interval_max: float = 15.0,
+    conn_interval_max: float = 7.5,
+    mailbox: bool = False,
+    mailbox_dir: str = DEFAULT_MAILBOX_DIR,
 ) -> dict:
-    """Advertise sync beacon, accept one L2CAP CoC session, exchange test_kb each way."""
+    """Advertise sync beacon, accept one L2CAP CoC session, exchange test_kb or mailbox."""
     if mode not in ('secure', 'insecure'):
         raise ValueError(f'invalid sync mode: {mode}')
     key = load_key(key_path)
-    flags = FLAG_SECURE if mode == 'secure' else FLAG_INSECURE
+    flags = (FLAG_SECURE if mode == 'secure' else FLAG_INSECURE) | (FLAG_MAILBOX if mailbox else 0)
     adv_counter = next_sync_counter(counter_file)
     ad_data = build_sync_adv_data(key, psm=psm, flags=flags, counter=adv_counter)
     seen_nonces: set = set()
@@ -892,6 +984,8 @@ async def run_on_device(
                 tx_max_inflight=tx_max_inflight,
                 optimize_link=optimize_link,
                 conn_interval_max=conn_interval_max,
+                mailbox=mailbox,
+                mailbox_dir=mailbox_dir,
             )
             log.success(
                 f'[SyncBLE] Exchange OK ({mode}): rx={stats["rx_bytes"]}B '
@@ -1044,7 +1138,9 @@ async def run_sync_once(
     tx_max_inflight: int = 0,
     optimize_link: bool = False,
     debug_log_path: Optional[str] = None,
-    conn_interval_max: float = 15.0,
+    conn_interval_max: float = 7.5,
+    mailbox: bool = False,
+    mailbox_dir: str = DEFAULT_MAILBOX_DIR,
 ) -> int:
     """Standalone one-shot mode: cooperatively pause achar.sh, open /dev/stpbt, run one sync window, release radio."""
     if process_start_t is None:
@@ -1094,8 +1190,12 @@ async def run_sync_once(
             stats.update(read_memory_kb())
             log.warning('[SyncBLE] Radio busy after cooperative pause; aborting without signaling holders')
         else:
-            os.makedirs(os.path.dirname(keys_file), exist_ok=True)
-            keystore = JsonKeyStore(namespace=None, filename=keys_file)
+            if mode == 'secure':
+                os.makedirs(os.path.dirname(keys_file), exist_ok=True)
+                keystore = JsonKeyStore(namespace=None, filename=keys_file)
+            else:
+                # 7B (insecure): never persist LE keys or load peer IRKs into MediaTek resolving list.
+                keystore = None
 
             def configure(device):
                 device.classic_enabled = False
@@ -1103,7 +1203,11 @@ async def run_sync_once(
                 device.discoverable = False
                 device.connectable = True
                 device.keystore = keystore
-                device.pairing_config_factory = create_sync_pairing_config
+                device.pairing_config_factory = lambda _c=None: create_sync_pairing_config(
+                    _c, bonding=(mode == 'secure')
+                )
+                if mode == 'insecure':
+                    device.disable_address_resolution_offload = True
 
             prepare_bt()
             transport, device = await create_bumble_device(
@@ -1125,6 +1229,8 @@ async def run_sync_once(
                 tx_max_inflight=tx_max_inflight,
                 optimize_link=optimize_link,
                 conn_interval_max=conn_interval_max,
+                mailbox=mailbox,
+                mailbox_dir=mailbox_dir,
             )
     except Exception as e:
         stats['error'] = errstr(e)

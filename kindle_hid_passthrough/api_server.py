@@ -120,7 +120,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._controller.request_beacon_stop()
                 self._send_json({"ok": True})
             case '/sync/once':
-                self._handle_sync_once(param('mode'), param('timeout'), param('test_kb'), param('key'))
+                self._handle_sync_once(
+                    param('mode'), param('timeout'), param('test_kb'),
+                    param('key'), param('mailbox'), param('mailbox_dir')
+                )
             case '/logs':
                 self._handle_logs(param('lines'))
             case '/media/toggle':
@@ -309,8 +312,9 @@ class RequestHandler(BaseHTTPRequestHandler):
         else:
             self._send_json({"ok": False, "error": "Bluetooth stopped"})
 
-    def _handle_sync_once(self, mode_str, timeout_str, test_kb_str, key_path):
-        """Run a single BLE L2CAP CoC sync test window on the live host."""
+    def _handle_sync_once(self, mode_str, timeout_str, test_kb_str, key_path,
+                          mailbox_str=None, mailbox_dir=None):
+        """Run a single BLE L2CAP CoC sync test or mailbox window on the live host."""
         mode = mode_str or 'insecure'
         if mode not in ('insecure', 'secure'):
             self._send_json({"ok": False, "error": "mode must be insecure or secure"})
@@ -321,8 +325,10 @@ class RequestHandler(BaseHTTPRequestHandler):
         except ValueError as e:
             self._send_json({"ok": False, "error": str(e) or "invalid parameters"})
             return
+        mailbox = str(mailbox_str or '').lower() in ('1', 'true', 'yes')
         res = self._controller.request_sync_once(
-            mode=mode, timeout=timeout, test_kb=test_kb, key_path=key_path
+            mode=mode, timeout=timeout, test_kb=test_kb, key_path=key_path,
+            mailbox=mailbox, mailbox_dir=mailbox_dir,
         )
         self._send_json(res)
 

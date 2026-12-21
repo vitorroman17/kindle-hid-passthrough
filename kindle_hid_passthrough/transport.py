@@ -260,7 +260,8 @@ async def create_bumble_device(transport_spec=None, configure=None):
         device.irk = (bytes(bd_addr) * 3)[:16]
 
         device.address_resolution_offload = (
-            device.host.supports_le_features(LeFeatureMask.LL_PRIVACY)
+            not getattr(device, 'disable_address_resolution_offload', False)
+            and device.host.supports_le_features(LeFeatureMask.LL_PRIVACY)
             and device.host.supports_command(HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST_COMMAND)
         )
 

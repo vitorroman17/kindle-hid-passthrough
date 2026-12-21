@@ -49,6 +49,7 @@ def _ensure_bumble_stubs():
     hci.HCI_LE_Read_Maximum_Data_Length_Command = _Dummy
     hci.HCI_LE_Read_Suggested_Default_Data_Length_Command = _Dummy
     hci.HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST_COMMAND = 0
+    hci.HCI_Read_BD_ADDR_Command = _Dummy
     hci.LeFeatureMask = types.SimpleNamespace(LL_PRIVACY=0)
     keys.JsonKeyStore = _Dummy
     l2cap.LeCreditBasedChannelSpec = _Dummy
@@ -390,7 +391,7 @@ def test_optimize_le_link_best_effort():
     assert calls == [
         ('dle', 251, 2120),
         ('phy', [2], [2]),
-        ('upd', 7.5, 15.0, 0, 5000.0, True),
+        ('upd', 7.5, 7.5, 0, 5000.0, True),
     ]
     assert stats['dle_set'] == 'ok'
     assert 'unsupported' in stats['phy_set']
@@ -469,3 +470,143 @@ def test_session_attaches_reader_before_optimize_link():
     asyncio.run(run_full())
     assert order == ['optimize_with_sink']
     assert stats['ok'] is True
+
+
+def test_mailbox_collect_deliver_and_safety():
+    import json
+    with tempfile.TemporaryDirectory() as tmp:
+        outbox = Path(tmp) / 'saida'
+        outbox.mkdir()
+        (outbox / 'pos_kindle.json').write_text('{"v":1,"items":[{"md5":"abc"}]}', encoding='utf-8')
+        (outbox / '.ignored.tmp').write_text('partial', encoding='utf-8')
+        (outbox / 'notes.txt').write_text('skip', encoding='utf-8')
+
+        envelope, paths = sync_ble.collect_mailbox_outbox(tmp)
+        assert [Path(p).name for p in paths] == ['pos_kindle.json']
+        decoded = json.loads(envelope.decode('utf-8'))
+        assert decoded == {'v': 1, 'files': [{'name': 'pos_kindle.json', 'content': '{"v":1,"items":[{"md5":"abc"}]}'}]}
+
+        written = sync_ble.deliver_mailbox_inbox(tmp, envelope)
+        assert written == ['pos_kindle.json']
+        assert (Path(tmp) / 'entrada' / 'pos_kindle.json').read_text(encoding='utf-8') == '{"v":1,"items":[{"md5":"abc"}]}'
+
+        bad_env = json.dumps({'v': 1, 'files': [{'name': '../evil.json', 'content': '{}'}]}).encode('utf-8')
+        with pytest.raises(ValueError, match='unsafe'):
+            sync_ble.deliver_mailbox_inbox(tmp, bad_env)
+
+        assert sync_ble.clear_sent_outbox(paths) == 1
+        assert not (outbox / 'pos_kindle.json').exists()
+        assert (outbox / '.ignored.tmp').exists()
+
+
+def test_mailbox_session_roundtrip_and_no_clear_without_ack():
+    import asyncio
+    import json
+
+    class FakeConn:
+        peer_address = 'AA:BB:CC:DD:EE:FF'
+        is_encrypted = False
+        parameters = None
+        data_length = None
+        phy = None
+        handle = 1
+
+        def on(self, _evt, _cb):
+            pass
+
+        def remove_listener(self, _evt, _cb):
+            pass
+
+    class FakeChannel:
+        peer_mtu = 4096
+        peer_mps = 247
+        credits = 32
+        out_queue = []
+        out_sdu = b''
+        connection = FakeConn()
+
+        def __init__(self):
+            self.sink = None
+            self.written = []
+
+        def on(self, _evt, _cb):
+            pass
+
+        def write(self, data):
+            self.written.append(bytes(data))
+
+        async def drain(self):
+            pass
+
+    with tempfile.TemporaryDirectory() as tmp:
+        outbox = Path(tmp) / 'saida'
+        outbox.mkdir()
+        (outbox / 'pos_kindle.json').write_text('{"v":1,"src":"kindle"}', encoding='utf-8')
+
+        peer_env = json.dumps({'v': 1, 'files': [{'name': 'pos_s24.json', 'content': '{"v":1,"src":"s24"}'}]}).encode('utf-8')
+        peer_nonce = b'\x11' * 8
+        my_nonce = b'\x22' * 8
+        flags = sync_ble.FLAG_INSECURE | sync_ble.FLAG_MAILBOX
+        peer_hello = sync_ble.build_hello(TEST_KEY, flags, peer_nonce, timestamp=1700000000)
+        peer_frame = sync_ble.encode_frame(TEST_KEY, my_nonce, sync_ble.FRAME_TYPE_MAILBOX, peer_env)
+
+        async def run_case(ack_byte):
+            ch = FakeChannel()
+            stats = {}
+            orig_write = ch.write
+
+            def fake_write(data):
+                orig_write(data)
+                if len(data) == sync_ble.HELLO_LEN:
+                    ch.sink(peer_frame)
+
+            ch.write = fake_write
+
+            async def fake_read(self, n, timeout=15.0):
+                if n == 1:
+                    return ack_byte
+                return await orig_read(self, n, timeout=timeout)
+
+            orig_read = sync_ble._ChannelReader.read_exact
+            with mock.patch.object(sync_ble, '_optimize_le_link', return_value=None), \
+                    mock.patch.object(sync_ble.os, 'urandom', return_value=my_nonce), \
+                    mock.patch.object(sync_ble._ChannelReader, 'read_exact', fake_read):
+                # Seed HELLO as soon as sink attaches
+                orig_init = sync_ble._ChannelReader.__init__
+
+                def seeded_init(self, channel):
+                    orig_init(self, channel)
+                    channel.sink(peer_hello)
+
+                with mock.patch.object(sync_ble._ChannelReader, '__init__', seeded_init):
+                    await sync_ble._handle_sync_session(
+                        ch, TEST_KEY, 'insecure', flags, 0, set(), 0.0, 0.0, stats,
+                        mailbox=True, mailbox_dir=tmp,
+                    )
+            return ch, stats
+
+        # Without valid ACK, outbox MUST remain intact
+        with pytest.raises(ValueError, match='unexpected ACK'):
+            asyncio.run(run_case(b'\x15'))
+        assert (outbox / 'pos_kindle.json').exists()
+
+        # With valid ACK, inbox delivered AND outbox cleared
+        ch, stats = asyncio.run(run_case(sync_ble.ACK_BYTE))
+        assert stats['ok'] is True
+        assert stats['rx_file_names'] == ['pos_s24.json']
+        assert stats['tx_file_names'] == ['pos_kindle.json']
+        assert stats['tx_cleared'] == 1
+        assert (Path(tmp) / 'entrada' / 'pos_s24.json').read_text(encoding='utf-8') == '{"v":1,"src":"s24"}'
+        assert not (outbox / 'pos_kindle.json').exists()
+
+
+def test_real_daemon_imports():
+    # Ensure daemon modules import cleanly when run without stubs (catches missing stdlib imports like `os`)
+    import subprocess
+    code = (
+        f"import sys; sys.path.insert(0, {str(PKG_DIR)!r}); "
+        "import api_server, controller, daemon, host, main, sync_ble, transport"
+    )
+    res = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+

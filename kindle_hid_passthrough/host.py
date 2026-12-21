@@ -875,6 +875,8 @@ class HIDHost(ClassicMixin, BLEMixin):
         timeout: float = 20.0,
         test_kb: int = 100,
         key_path: Optional[str] = None,
+        mailbox: bool = False,
+        mailbox_dir: Optional[str] = None,
     ) -> dict:
         if not self.device:
             return {'ok': False, 'error': 'Bluetooth stopped'}
@@ -894,6 +896,9 @@ class HIDHost(ClassicMixin, BLEMixin):
             timeout=timeout,
             test_kb=test_kb,
             optimize_link=True,
+            conn_interval_max=7.5,
+            mailbox=mailbox,
+            mailbox_dir=mailbox_dir or sync_ble.DEFAULT_MAILBOX_DIR,
         )
 
     # ==================== PAIRING ====================
