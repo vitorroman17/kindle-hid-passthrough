@@ -43,6 +43,7 @@ from bumble.hci import (
     HCI_LE_Read_Suggested_Default_Data_Length_Command,
     OwnAddressType,
     Phy,
+    Role,
 )
 from bumble.keys import JsonKeyStore
 from bumble.l2cap import LeCreditBasedChannelSpec
@@ -960,6 +961,7 @@ async def run_on_device(
     stats['host_caps'] = await _collect_host_caps(device)
 
     done = asyncio.Event()
+    link_lost = asyncio.Event()
     active_conn = None
     active_channel = None
     t_conn = None
@@ -967,10 +969,20 @@ async def run_on_device(
 
     def on_le_conn(conn):
         nonlocal active_conn, t_conn
-        if getattr(conn, 'transport', None) == BT_LE_TRANSPORT:
-            active_conn = conn
-            t_conn = time.monotonic()
-            log.info(f'[SyncBLE] LE connection from {conn.peer_address}')
+        # Links we initiated are HID devices, not a peer answering the window.
+        if (getattr(conn, 'transport', None) != BT_LE_TRANSPORT
+                or getattr(conn, 'role', None) != Role.PERIPHERAL):
+            return
+        active_conn = conn
+        t_conn = time.monotonic()
+        conn.on('disconnection', on_le_disconn)
+        log.info(f'[SyncBLE] LE connection from {conn.peer_address}')
+
+    def on_le_disconn(_reason):
+        nonlocal active_conn
+        active_conn = None
+        if active_channel is None:
+            link_lost.set()
 
     async def session_runner(channel):
         nonlocal active_channel
@@ -1012,7 +1024,8 @@ async def run_on_device(
     server = device.create_l2cap_server(spec=spec, handler=on_coc_channel)
     device.on('connection', on_le_conn)
     advertising = False
-    try:
+
+    async def advertise():
         await device.start_advertising(
             advertising_type=AdvertisingType.UNDIRECTED_CONNECTABLE_SCANNABLE,
             own_address_type=OwnAddressType.PUBLIC,
@@ -1021,6 +1034,26 @@ async def run_on_device(
             advertising_interval_min=100,
             advertising_interval_max=100,
         )
+
+    async def wait_exchange():
+        """Return once an exchange ends, listening again after a link that
+        dropped before opening its channel."""
+        while True:
+            waiters = [asyncio.create_task(done.wait()),
+                       asyncio.create_task(link_lost.wait())]
+            try:
+                await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for w in waiters:
+                    w.cancel()
+            if done.is_set():
+                return
+            link_lost.clear()
+            log.info('[SyncBLE] Link lost before the exchange, advertising again')
+            await advertise()
+
+    try:
+        await advertise()
         advertising = True
         t_adv_start = time.monotonic()
         stats['adv_start_epoch_ms'] = int(time.time() * 1000)
@@ -1031,7 +1064,8 @@ async def run_on_device(
             f'len={len(ad_data)}B timeout={timeout:.1f}s'
         )
 
-        wait_tasks = [asyncio.create_task(done.wait())]
+        exchange_task = asyncio.create_task(wait_exchange())
+        wait_tasks = [exchange_task]
         stop_task = None
         if stop_event is not None:
             stop_task = asyncio.create_task(stop_event.wait())
@@ -1043,6 +1077,7 @@ async def run_on_device(
             )
             for t in pending:
                 t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
             if stop_task is not None and stop_task in finished:
                 stats['aborted_by_suspend'] = True
                 stats['error'] = 'aborted_by_suspend'
@@ -1050,7 +1085,11 @@ async def run_on_device(
             elif not finished:
                 stats['error'] = 'timeout'
                 log.warning(f'[SyncBLE] Timed out after {timeout:.1f}s')
+            else:
+                exchange_task.result()
         except asyncio.CancelledError:
+            for t in wait_tasks:
+                t.cancel()
             stats['aborted_by_suspend'] = True
             stats['error'] = 'cancelled'
             raise

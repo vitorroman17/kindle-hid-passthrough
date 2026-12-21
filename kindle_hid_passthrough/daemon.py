@@ -24,6 +24,7 @@ from scanner import Scanner
 logger = logging.getLogger(__name__)
 
 SUSPEND_TIMEOUT = 10.0
+FIRST_SESSION_TIMEOUT_MAX = 960.0
 
 
 class HIDDaemon:
@@ -36,6 +37,7 @@ class HIDDaemon:
         self._suspended = False
         self._resume_event = asyncio.Event()
         self._paired_host = None
+        self._first_session_timeout = HIDHost.FIRST_SESSION_TIMEOUT
         # Set in main(): called with True/False as a pointer device connects/leaves.
         self.on_pointer_change = None
 
@@ -118,8 +120,17 @@ class HIDDaemon:
     async def resume(self):
         """Resume connections after scan/pair."""
         logger.info("Daemon resuming...")
+        self._first_session_timeout = HIDHost.FIRST_SESSION_TIMEOUT
         self._suspended = False
         self._resume_event.set()
+
+    def _adjust_first_session_timeout(self, host):
+        """Rebuild the transport less often while every device stays off."""
+        if host.had_session or not host.ready:
+            self._first_session_timeout = HIDHost.FIRST_SESSION_TIMEOUT
+        else:
+            self._first_session_timeout = min(
+                self._first_session_timeout * 2, FIRST_SESSION_TIMEOUT_MAX)
 
     def _has_devices(self, log_details=False) -> bool:
         """Check if any devices are configured."""
@@ -181,6 +192,7 @@ class HIDDaemon:
                     logger.info("=== Starting connection ===")
                     self.host = HIDHost()
                     self.host.on_pointer_change = self.on_pointer_change
+                    self.host.first_session_timeout = self._first_session_timeout
                     self._host_task = asyncio.create_task(
                         self.host.run()
                     )
@@ -204,6 +216,7 @@ class HIDDaemon:
                 # here avoids a race where both paths run host.cleanup() in
                 # parallel and deadlock on transport/connection teardown.
                 if self.host and not self._suspended:
+                    self._adjust_first_session_timeout(self.host)
                     try:
                         await self.host.cleanup()
                     except Exception:

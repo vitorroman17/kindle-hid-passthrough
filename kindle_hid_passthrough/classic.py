@@ -516,8 +516,10 @@ class ClassicMixin:
         await asyncio.sleep(self.ACTIVE_DELAY)
 
         attempt = 0
+        retry_interval = self.ACTIVE_RETRY_INTERVAL
         while True:
             attempt += 1
+            await self._sync_idle.wait()
             addresses = [d.address for d in self.classic_devices if d.address != '*']
             for addr in addresses:
                 if normalize_addr(addr) in self.sessions:
@@ -577,10 +579,15 @@ class ClassicMixin:
 
             # Page scan catches powered-on devices instantly; active paging is
             # the fallback, so with live links yield the radio to them and wifi.
+            # With nothing connected, back off: a device that is off costs radio
+            # time shared with wifi on every page.
             if self.sessions:
+                retry_interval = self.ACTIVE_RETRY_INTERVAL
                 await asyncio.sleep(self.ACTIVE_RETRY_INTERVAL_CONNECTED)
             else:
-                await asyncio.sleep(self.ACTIVE_RETRY_INTERVAL)
+                await asyncio.sleep(retry_interval)
+                retry_interval = min(retry_interval * 2,
+                                     self.ACTIVE_RETRY_INTERVAL_CONNECTED)
 
     def _classic_set_report_protocol(self, session):
         """Send HIDP SET_PROTOCOL(Report) on the control channel."""

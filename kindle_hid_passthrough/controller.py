@@ -26,6 +26,9 @@ GST_REAL_BIN = GST_BIN + ".real"
 
 __all__ = ['DaemonController']
 
+# Longer than reconnect_delay plus bringing the controller up.
+SYNC_READY_TIMEOUT = 8.0
+
 
 class DaemonController:
     """Coordinates between the HTTP server thread and the async daemon.
@@ -300,10 +303,24 @@ class DaemonController:
             logger.error(f"Sync once failed: {errstr(e)}")
             return {"ok": False, "error": errstr(e)}
 
+    async def _wait_radio_ready(self):
+        """The live host, waiting out a resume or a reconnect. None if Bluetooth
+        was turned off or did not come up in time."""
+        deadline = self.loop.time() + SYNC_READY_TIMEOUT
+        while self.bt_enabled:
+            host = self.daemon.host
+            if host is not None and host.ready and not self.daemon._suspended:
+                return host
+            if self.loop.time() >= deadline:
+                return None
+            await asyncio.sleep(0.1)
+        return None
+
     async def _do_sync_once(self, mode, timeout, test_kb, key_path, mailbox=False, mailbox_dir=None):
-        host = self.daemon.host
-        if host is None or self.daemon._suspended:
-            return {"ok": False, "error": "Bluetooth stopped"}
+        host = await self._wait_radio_ready()
+        if host is None:
+            return {"ok": False, "error": "Bluetooth starting" if self.bt_enabled
+                    else "Bluetooth stopped"}
         return await host.run_sync_window(
             mode=mode, timeout=timeout, test_kb=test_kb, key_path=key_path,
             mailbox=mailbox, mailbox_dir=mailbox_dir,

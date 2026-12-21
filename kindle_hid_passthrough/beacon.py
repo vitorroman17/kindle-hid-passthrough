@@ -40,6 +40,9 @@ class Beacon:
         self._track_task = track_task
         self._task = None
         self._deadline = 0.0
+        # Start, update and stop share one advertising set: interleaved they
+        # remove a set twice or update one that is gone.
+        self._lock = asyncio.Lock()
 
     @property
     def active(self) -> bool:
@@ -50,6 +53,10 @@ class Beacon:
             raise ValueError(f"advertising data must be 1..{MAX_DATA} bytes")
         seconds = max(1.0, min(float(seconds), MAX_SECONDS))
         ms = max(MIN_INTERVAL_MS, min(MAX_INTERVAL_MS, int(interval_ms)))
+        async with self._lock:
+            await self._advertise(data, seconds, ms)
+
+    async def _advertise(self, data: bytes, seconds: float, ms: int):
         loop = asyncio.get_running_loop()
         if self.active:
             adv_set = getattr(self.device, 'legacy_advertising_set', None)
@@ -89,22 +96,29 @@ class Beacon:
         loop = asyncio.get_running_loop()
         while True:
             left = self._deadline - loop.time()
-            if left <= 0:
-                break
-            await asyncio.sleep(min(left, 1.0))
-        await self._disable()
+            if left > 0:
+                await asyncio.sleep(min(left, 1.0))
+                continue
+            async with self._lock:
+                if self._deadline > loop.time():
+                    continue  # renewed while we waited for the lock
+                self._task = None
+                await self._disable()
+                return
 
     async def stop(self):
         # Disabling here, not in a finally of _run: a task cancelled before its
         # first step never runs its finally and would leave the radio advertising.
         # On host shutdown the tracked task is just cancelled; the transport
         # closes with it.
-        task = self._task
-        if task is None or task.done():
-            return
-        task.cancel()
-        try:
-            await task
-        except (asyncio.CancelledError, Exception):
-            pass
-        await self._disable()
+        async with self._lock:
+            task = self._task
+            if task is None or task.done():
+                return
+            self._task = None
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+            await self._disable()

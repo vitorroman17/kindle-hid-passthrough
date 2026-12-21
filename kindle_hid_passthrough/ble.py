@@ -107,6 +107,7 @@ class BLEMixin:
                     await asyncio.sleep(self.ACTIVE_RETRY_INTERVAL)
                     continue
 
+                await self._sync_idle.wait()
                 known = await self._seed_accept_list(missing)
 
                 matched_dev = None
@@ -129,7 +130,19 @@ class BLEMixin:
                 raise
             except Exception as e:
                 log.warning(f"[BLE] Connection failed: {e}")
+                if getattr(e, 'error_code', None) == HCI_COMMAND_DISALLOWED_ERROR:
+                    await self._cancel_stale_initiating()
                 await asyncio.sleep(2.0)
+
+    async def _cancel_stale_initiating(self):
+        """Free a controller that refuses the accept list because it still
+        holds a create-connection nobody is waiting for."""
+        async with self._radio_lock:
+            try:
+                await self.device.send_command(
+                    HCI_LE_Create_Connection_Cancel_Command())
+            except Exception as e:
+                log.debug(f"[BLE] Cancel of stale initiating failed: {e}")
 
     def _admit_ble_connection(self, connection, matched_dev=None, match_kind=None):
         """Create a session for a new BLE connection, dropping duplicates."""
@@ -268,7 +281,12 @@ class BLEMixin:
         pending = asyncio.get_running_loop().create_future()
 
         def on_connection(connection):
-            if connection.transport == BT_LE_TRANSPORT and not pending.done():
+            # A peer connecting to our advertising arrives here too, as a link
+            # where we are the peripheral. Taking it would reject that peer and
+            # leave our own create-connection running in the controller.
+            if (connection.transport == BT_LE_TRANSPORT
+                    and connection.role == Role.CENTRAL
+                    and not pending.done()):
                 pending.set_result(connection)
 
         def on_failure(error):

@@ -41,6 +41,7 @@ def _ensure_bumble_stubs():
     hci.Address = _Dummy
     hci.OwnAddressType = _Dummy
     hci.Phy = types.SimpleNamespace(LE_1M=1, LE_2M=2, LE_CODED=3)
+    hci.Role = types.SimpleNamespace(CENTRAL=0, PERIPHERAL=1)
     hci.HCI_AclDataPacket = _Dummy
     hci.HCI_LE_READ_MAXIMUM_DATA_LENGTH_COMMAND = 0x202F
     hci.HCI_LE_READ_SUGGESTED_DEFAULT_DATA_LENGTH_COMMAND = 0x2023

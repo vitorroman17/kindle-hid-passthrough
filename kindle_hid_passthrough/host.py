@@ -245,6 +245,7 @@ class HIDHost(ClassicMixin, BLEMixin):
     ACTIVE_RETRY_INTERVAL_CONNECTED = 60.0
     ACTIVE_CONNECT_TIMEOUT = 10
     FIRST_SESSION_TIMEOUT = 60.0
+    SYNC_ABORT_TIMEOUT = 6.0
     SETUP_TIMEOUT = 45.0
     LINK_PROBE_INTERVAL = 30.0
 
@@ -259,6 +260,14 @@ class HIDHost(ClassicMixin, BLEMixin):
         self._closing_connections = set()
 
         self._connection_tasks: set = set()
+        # Set by the daemon, which lengthens it while nothing ever connects.
+        self.first_session_timeout = self.FIRST_SESSION_TIMEOUT
+        self.had_session = False
+        self.ready = False
+        self._sync_stop = None
+        # Cleared for the length of a sync window; the connect loops wait on it.
+        self._sync_idle = asyncio.Event()
+        self._sync_idle.set()
         self._ble_param_updates: set = set()
 
         self.classic_devices: List[DeviceConfig] = []
@@ -551,6 +560,7 @@ class HIDHost(ClassicMixin, BLEMixin):
 
         self._parse_devices()
         await self.start()
+        self.ready = True
 
         for dev in self.classic_devices + self.ble_devices:
             if dev.address != '*':
@@ -614,20 +624,22 @@ class HIDHost(ClassicMixin, BLEMixin):
         went to sleep, not a broken transport: the handlers keep initiating
         on the open radio, so rebuilding would only make us deaf for a while.
         """
-        had_session = False
         while True:
             self._sessions_changed.clear()
             media_alive = bool(self.media_remote
                                and self.media_remote.connections)
-            if self.sessions or media_alive or had_session:
-                had_session = True
+            if self.sessions or media_alive or self.had_session:
+                self.had_session = True
                 await self._sessions_changed.wait()
                 continue
             try:
                 await asyncio.wait_for(
                     self._sessions_changed.wait(),
-                    timeout=self.FIRST_SESSION_TIMEOUT)
+                    timeout=self.first_session_timeout)
             except asyncio.TimeoutError:
+                if self.sync_active:
+                    await self._sync_idle.wait()
+                    continue
                 log.warning("Connection timeout - no device connected")
                 raise InvalidStateError("No device connected within timeout")
 
@@ -862,12 +874,32 @@ class HIDHost(ClassicMixin, BLEMixin):
     async def advertise_beacon(self, data: bytes, seconds: float, interval_ms: int) -> bool:
         if not self.device or not self.beacon:
             return False
+        if self.sync_active:
+            # One advertising set: taking it would cut the sync window. The
+            # caller renews every few seconds and gets the radio back then.
+            return True
         await self.beacon.advertise(data, seconds, interval_ms)
         return True
 
     async def stop_beacon(self):
         if self.beacon:
             await self.beacon.stop()
+
+    # ==================== SYNC ====================
+
+    @property
+    def sync_active(self) -> bool:
+        return not self._sync_idle.is_set()
+
+    async def _abort_sync_window(self):
+        """End a running sync window before the transport goes away."""
+        if not self.sync_active:
+            return
+        self._sync_stop.set()
+        try:
+            await asyncio.wait_for(self._sync_idle.wait(), self.SYNC_ABORT_TIMEOUT)
+        except asyncio.TimeoutError:
+            log.warning("[SyncBLE] Window did not end in time")
 
     async def run_sync_window(
         self,
@@ -885,21 +917,28 @@ class HIDHost(ClassicMixin, BLEMixin):
                 'ok': False,
                 'error': 'LE disabled (set [sync_ble] enabled=true or KINDLE_HID_SYNC_BLE=1)',
             }
+        if self.sync_active:
+            return {'ok': False, 'error': 'locked'}
         import sync_ble
-        beacon_was_active = bool(self.beacon and self.beacon.active)
-        if beacon_was_active:
-            await self.beacon.stop()
-        return await sync_ble.run_on_device(
-            self.device,
-            key_path=key_path or sync_ble.DEFAULT_KEY_PATH,
-            mode=mode,
-            timeout=timeout,
-            test_kb=test_kb,
-            optimize_link=True,
-            conn_interval_max=7.5,
-            mailbox=mailbox,
-            mailbox_dir=mailbox_dir or sync_ble.DEFAULT_MAILBOX_DIR,
-        )
+        self._sync_stop = asyncio.Event()
+        self._sync_idle.clear()
+        try:
+            if self.beacon:
+                await self.beacon.stop()
+            return await sync_ble.run_on_device(
+                self.device,
+                key_path=key_path or sync_ble.DEFAULT_KEY_PATH,
+                mode=mode,
+                timeout=timeout,
+                test_kb=test_kb,
+                stop_event=self._sync_stop,
+                optimize_link=True,
+                conn_interval_max=7.5,
+                mailbox=mailbox,
+                mailbox_dir=mailbox_dir or sync_ble.DEFAULT_MAILBOX_DIR,
+            )
+        finally:
+            self._sync_idle.set()
 
     # ==================== PAIRING ====================
 
@@ -931,6 +970,7 @@ class HIDHost(ClassicMixin, BLEMixin):
 
         self._sessions_changed = asyncio.Event()
         self._radio_lock = asyncio.Lock()
+        self.ready = True
 
         if session.is_alive():
             self._register_session(session)
@@ -1204,6 +1244,8 @@ class HIDHost(ClassicMixin, BLEMixin):
 
     async def cleanup(self):
         """Clean up resources."""
+        self.ready = False
+        await self._abort_sync_window()
         # Producers first: _close_audio_session awaits, and the task that sets
         # up AVDTP spends seconds between connect and start. Closing first let
         # that task install a fresh streamer into the session we had just
