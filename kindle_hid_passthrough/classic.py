@@ -511,6 +511,14 @@ class ClassicMixin:
 
         return False
 
+    def _classic_addresses_to_page(self):
+        """Configured devices worth paging. With a headset connected the others
+        are left alone: only one plays, and paging cuts into its audio."""
+        has_audio = any(s.protocol == Protocol.CLASSIC_AUDIO
+                        for s in self.sessions.values())
+        return [d.address for d in self.classic_devices if d.address != '*'
+                and not (has_audio and d.protocol == Protocol.CLASSIC_AUDIO)]
+
     async def _classic_active_connect_loop(self):
         """Actively page configured Classic devices lacking a session."""
         if self._first_page_done.is_set():
@@ -521,7 +529,7 @@ class ClassicMixin:
         while True:
             attempt += 1
             await self._sync_idle.wait()
-            addresses = [d.address for d in self.classic_devices if d.address != '*']
+            addresses = self._classic_addresses_to_page()
             addresses.sort(key=lambda a: normalize_addr(a) != self.connect_first)
             for addr in addresses:
                 if normalize_addr(addr) != self.connect_first:

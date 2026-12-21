@@ -32,7 +32,8 @@ def make_host():
     h = host_module.HIDHost('fake')
     h.device = FakeDevice()
     h._radio_lock = asyncio.Lock()
-    h.classic_devices = [types.SimpleNamespace(address=a, name=None) for a in (AIRDOTS, BUDS)]
+    h.classic_devices = [types.SimpleNamespace(
+        address=a, name=None, protocol=Protocol.CLASSIC_AUDIO) for a in (AIRDOTS, BUDS)]
     h.ble_devices = [types.SimpleNamespace(address='FF:FF:11:89:8F:CD', name=None)]
     return h
 
@@ -71,6 +72,18 @@ def test_without_a_request_the_order_is_unchanged():
         await asyncio.sleep(0.05)
         assert h.device.paged == [AIRDOTS]
         task.cancel()
+    asyncio.run(run())
+
+
+def test_a_connected_headset_stops_the_search_for_others():
+    async def run():
+        h = make_host()
+        keyboard = 'DC:2C:26:DF:AB:DC'
+        h.classic_devices.append(types.SimpleNamespace(
+            address=keyboard, name=None, protocol=Protocol.CLASSIC))
+        assert h._classic_addresses_to_page() == [AIRDOTS, BUDS, keyboard]
+        h.sessions[BUDS] = types.SimpleNamespace(protocol=Protocol.CLASSIC_AUDIO)
+        assert h._classic_addresses_to_page() == [keyboard]
     asyncio.run(run())
 
 
