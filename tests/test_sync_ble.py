@@ -390,9 +390,9 @@ def test_optimize_le_link_best_effort():
     stats = {}
     asyncio.run(sync_ble._optimize_le_link(FakeConn(), stats))
     assert calls == [
-        ('upd', 7.5, 7.5, 0, 5000.0, True),
         ('dle', 251, 2120),
         ('phy', [2], [2]),
+        ('upd', 7.5, 7.5, 0, 5000.0, True),
     ]
     assert stats['dle_set'] == 'ok'
     assert 'unsupported' in stats['phy_set']

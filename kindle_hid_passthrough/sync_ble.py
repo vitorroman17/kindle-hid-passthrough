@@ -592,26 +592,14 @@ async def _collect_host_caps(device) -> dict:
 
 
 async def _optimize_le_link(conn, stats: dict, conn_interval_max: float = 7.5) -> None:
-    """Best-effort short conn interval, DLE (tx_time=2120 us) and LE 2M PHY.
+    """Best-effort DLE (tx_time=2120 us), LE 2M PHY, and short conn interval.
 
-    The interval goes first: every link procedure takes a few connection events,
-    so the other two finish sooner on the short one.
+    The interval goes last: asked for first, the PHY update never completes on
+    the PW6 and the link stays at 1M, halving the peer->Kindle rate.
 
     On Kindle PW6 (MediaTek Bellatrix4), max_tx_time otherwise stays stuck at
     328 us (27-octet LL PDUs), throttling Kindle->peer TX to ~0.8 KB/s.
     """
-    upd = getattr(conn, 'update_parameters', None)
-    if callable(upd):
-        try:
-            iv_max = max(7.5, float(conn_interval_max))
-            stats['conn_interval_req'] = [7.5, iv_max]
-            await asyncio.wait_for(
-                upd(7.5, iv_max, 0, 5000.0, use_l2cap=True), timeout=1.5
-            )
-            stats['conn_param_req'] = 'ok'
-        except Exception as e:
-            stats['conn_param_req'] = errstr(e)
-
     set_dl = getattr(conn, 'set_data_length', None)
     if callable(set_dl):
         try:
@@ -629,6 +617,18 @@ async def _optimize_le_link(conn, stats: dict, conn_interval_max: float = 7.5) -
             stats['phy_set'] = 'ok'
         except Exception as e:
             stats['phy_set'] = errstr(e)
+
+    upd = getattr(conn, 'update_parameters', None)
+    if callable(upd):
+        try:
+            iv_max = max(7.5, float(conn_interval_max))
+            stats['conn_interval_req'] = [7.5, iv_max]
+            await asyncio.wait_for(
+                upd(7.5, iv_max, 0, 5000.0, use_l2cap=True), timeout=1.5
+            )
+            stats['conn_param_req'] = 'ok'
+        except Exception as e:
+            stats['conn_param_req'] = errstr(e)
 
 
 async def _write_chunked(
