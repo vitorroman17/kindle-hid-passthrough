@@ -200,6 +200,7 @@ def build_sync_adv_data(
     psm: int = DEFAULT_PSM,
     flags: int = FLAG_INSECURE,
     counter: Optional[int] = None,
+    kind: int = TYPE_SYNC,
 ) -> bytes:
     """Build legacy AD payload (26 bytes <= 31) with HMAC-signed sync beacon."""
     if counter is None:
@@ -207,9 +208,9 @@ def build_sync_adv_data(
     cnt_bytes = struct.pack('>I', int(counter) & 0xFFFFFFFF)
     psm_bytes = struct.pack('>H', int(psm) & 0xFFFF)
     flags_byte = bytes([int(flags) & 0xFF])
-    signed = bytes([PROTO_VERSION, TYPE_SYNC]) + cnt_bytes + psm_bytes + flags_byte
+    signed = bytes([PROTO_VERSION, kind]) + cnt_bytes + psm_bytes + flags_byte
     mac = hmac.new(key, signed, hashlib.sha256).digest()[:8]
-    mfg_payload = MAGIC_MFG + bytes([PROTO_VERSION, TYPE_SYNC]) + cnt_bytes + mac + psm_bytes + flags_byte
+    mfg_payload = MAGIC_MFG + bytes([PROTO_VERSION, kind]) + cnt_bytes + mac + psm_bytes + flags_byte
     # Flags AD (0x06 = LE General Discoverable | BR/EDR Not Supported) + Mfg AD (0xFF)
     flags_ad = b'\x02\x01\x06'
     mfg_ad = bytes([1 + 2 + len(mfg_payload), 0xFF]) + struct.pack('<H', COMPANY_ID) + mfg_payload
