@@ -272,6 +272,9 @@ def test_transport_rebuilds_back_off_and_reset():
             d._adjust_first_session_timeout(idle)
             seen.append(d._first_session_timeout)
         assert seen == [120, 240, 480, 960, 960, 960]
+        # A host that never opened the radio says nothing about the devices.
+        d._adjust_first_session_timeout(types.SimpleNamespace(had_session=False, ready=False))
+        assert d._first_session_timeout == 960
         d._adjust_first_session_timeout(types.SimpleNamespace(had_session=True, ready=True))
         assert d._first_session_timeout == 60
     asyncio.run(run())

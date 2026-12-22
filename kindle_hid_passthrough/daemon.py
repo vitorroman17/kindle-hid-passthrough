@@ -128,9 +128,9 @@ class HIDDaemon:
 
     def _adjust_first_session_timeout(self, host):
         """Rebuild the transport less often while every device stays off."""
-        if host.had_session or not host.ready:
+        if host.had_session:
             self._first_session_timeout = HIDHost.FIRST_SESSION_TIMEOUT
-        else:
+        elif host.ready:
             self._first_session_timeout = min(
                 self._first_session_timeout * 2, FIRST_SESSION_TIMEOUT_MAX)
 
