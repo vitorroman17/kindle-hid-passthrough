@@ -31,7 +31,7 @@ from config import Protocol, clean_device_name, config, get_version, normalize_a
 from device_cache import DeviceCache
 from logging_utils import errstr, log
 from media_remote import MEDIA_REMOTE_COD, MediaRemote
-from pairing import create_keystore, create_pairing_config
+from pairing import create_keystore, create_pairing_config, install_legacy_pin_handler
 from transport import create_bumble_device
 from uhid_handler import (
     Bus,
@@ -80,6 +80,7 @@ class DeviceSession:
         self.protocol = protocol
         self.connection = connection
         self.connected_at = time.monotonic()
+        self.drop_reason = None
         self.peer = None
         self.channels = None
         self.uhid_loop = None
@@ -463,6 +464,8 @@ class HIDHost(ClassicMixin, BLEMixin):
         self.device.l2cap_channel_manager.on_l2cap_connection_parameter_update_request = \
             self._on_l2cap_conn_param_request
         self.beacon = Beacon(self.device, self._track_task)
+        if pairing:
+            install_legacy_pin_handler(self.device)
 
         if self.device.address_resolution_offload:
             await self._set_device_privacy_modes()
@@ -735,7 +738,11 @@ class HIDHost(ClassicMixin, BLEMixin):
 
     def _new_session(self, address: str, protocol: Protocol, connection) -> DeviceSession:
         """Session factory for the protocol mixins (avoids circular imports)."""
-        return DeviceSession(address, protocol, connection)
+        session = DeviceSession(address, protocol, connection)
+        connection.on(
+            'disconnection',
+            lambda reason: setattr(session, 'drop_reason', reason))
+        return session
 
     def _register_session(self, session: DeviceSession):
         self.sessions[session.address] = session
@@ -760,6 +767,11 @@ class HIDHost(ClassicMixin, BLEMixin):
         log.warning(f"[{proto}] Device disconnected: {session.address} "
                     f"(reason={reason} {HCI_Constant.error_name(reason)}) "
                     f"after {uptime:.1f}s {state}")
+        params = getattr(session.connection, 'parameters', None)
+        if session.protocol == Protocol.BLE and params is not None:
+            log.info(f"[BLE] Link had interval {params.connection_interval}ms, "
+                     f"latency {params.peripheral_latency}, "
+                     f"timeout {params.supervision_timeout}ms")
 
         if reason == 5 and session.protocol == Protocol.CLASSIC:
             log.info("[Classic] Authentication failure - will clear stale key and retry")
@@ -971,10 +983,22 @@ class HIDHost(ClassicMixin, BLEMixin):
 
         await self.start(pairing=True)
 
-        if protocol in (Protocol.CLASSIC, Protocol.CLASSIC_AUDIO):
-            return await self._pair_classic(address, protocol)
-        else:
+        try:
+            if protocol in (Protocol.CLASSIC, Protocol.CLASSIC_AUDIO):
+                return await self._pair_classic(address, protocol)
             return await self._pair_ble(address)
+        except asyncio.CancelledError:
+            session = self._pairing_session
+            if session is None or session.drop_reason is None:
+                raise
+            reason = session.drop_reason
+            log.error(f"[{protocol.value.upper()}] Pairing failed: device disconnected "
+                      f"(reason={reason} {HCI_Constant.error_name(reason)}) "
+                      f"after {time.monotonic() - session.connected_at:.1f}s")
+            session.connection = None
+            await session.cleanup()
+            self._pairing_session = None
+            return False
 
     async def continue_after_pairing(self):
         """Serve all configured devices, adopting the paired session."""

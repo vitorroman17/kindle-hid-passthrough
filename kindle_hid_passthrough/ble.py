@@ -22,6 +22,7 @@ from bumble.gatt import (
 from bumble.hci import (
     Address,
     HCI_COMMAND_DISALLOWED_ERROR,
+    HCI_Command_Complete_Event,
     HCI_Constant,
     HCI_Error,
     HCI_LE_Add_Device_To_Filter_Accept_List_Command,
@@ -29,6 +30,7 @@ from bumble.hci import (
     HCI_LE_Connection_Update_Command,
     HCI_LE_Create_Connection_Cancel_Command,
     HCI_LE_Create_Connection_Command,
+    HCI_UNSPECIFIED_ERROR_ERROR,
     OwnAddressType,
     Role,
 )
@@ -57,6 +59,7 @@ class BLEMixin:
     BLE_PARAM_UPDATE_TIMEOUT = 45.0
     BLE_SCAN_START_RETRIES = 3
     BLE_SCAN_START_RETRY_DELAY = 0.5
+    BLE_REFUSED_LIMIT = 3
 
     async def _run_ble_handler(self):
         """Handle BLE connections."""
@@ -100,6 +103,7 @@ class BLEMixin:
         """Connect to configured BLE devices using the filter accept list."""
         log.info("[BLE] Accept-list handler running")
 
+        refused = 0
         while True:
             try:
                 missing = self._ble_missing_addresses()
@@ -114,6 +118,7 @@ class BLEMixin:
                 matched_dev = None
                 match_kind = None
                 connection = await self._ble_initiate(self.BLE_INIT_WINDOW)
+                refused = 0
 
                 if connection is None:
                     match = await self._ble_scan_for_rotated(known, self.BLE_SCAN_WINDOW)
@@ -129,10 +134,17 @@ class BLEMixin:
 
             except asyncio.CancelledError:
                 raise
+            except HCI_Error as e:
+                refused += 1
+                log.warning(f"[BLE] Controller refused to connect "
+                            f"({refused}/{self.BLE_REFUSED_LIMIT}): {e}")
+                if refused >= self.BLE_REFUSED_LIMIT:
+                    raise InvalidStateError("[BLE] Controller keeps refusing to connect, resetting it")
+                if e.error_code == HCI_COMMAND_DISALLOWED_ERROR:
+                    await self._cancel_stale_initiating()
+                await asyncio.sleep(2.0)
             except Exception as e:
                 log.warning(f"[BLE] Connection failed: {e}")
-                if getattr(e, 'error_code', None) == HCI_COMMAND_DISALLOWED_ERROR:
-                    await self._cancel_stale_initiating()
                 await asyncio.sleep(2.0)
 
     async def _cancel_stale_initiating(self):
@@ -182,6 +194,11 @@ class BLEMixin:
         if match_kind == 'name' and matched_dev is not None:
             self._save_rotated_address(matched_dev, session.address)
             self._parse_devices()
+        else:
+            dev = self._configured_rpa_for(session.address)
+            if dev is not None:
+                self._save_rotated_address(dev, session.address)
+                self._parse_devices()
 
         self._load_cached_descriptor(session)
         await self._setup_ble_hid(session)
@@ -194,6 +211,9 @@ class BLEMixin:
             ChannelManager.on_l2cap_connection_parameter_update_request(manager, connection, cid, request)
             return
 
+        log.info(f"[BLE] {connection.peer_address} requested interval "
+                 f"{request.interval_min * 1.25}-{request.interval_max * 1.25}ms, "
+                 f"latency {request.latency}, timeout {request.timeout * 10}ms")
         manager.send_control_frame(connection, cid, L2CAP_Connection_Parameter_Update_Response(
             identifier=request.identifier,
             result=L2CAP_CONNECTION_PARAMETERS_ACCEPTED_RESULT,
@@ -309,10 +329,10 @@ class BLEMixin:
             self.device.connect_own_address_type = OwnAddressType.PUBLIC
             self.device.le_connecting = True
 
-            await self.device.send_command(
+            response = await self.device.send_command(
                 HCI_LE_Create_Connection_Command(
-                    le_scan_interval=96,
-                    le_scan_window=96,
+                    le_scan_interval=int(config.ble_scan_interval_ms / 0.625),
+                    le_scan_window=int(config.ble_scan_window_ms / 0.625),
                     initiator_filter_policy=0 if peer is not None else 1,
                     peer_address_type=peer.address_type if peer is not None else 0,
                     peer_address=peer if peer is not None else Address.ANY,
@@ -324,6 +344,10 @@ class BLEMixin:
                     min_ce_length=0,
                     max_ce_length=0,
                 ), check_result=True)
+            # A refused create comes back as Command Complete, which bumble reports as success.
+            if isinstance(response, HCI_Command_Complete_Event):
+                raw = getattr(response.return_parameters, 'data', response.return_parameters)
+                raise HCI_Error((raw[0] if raw else 0) or HCI_UNSPECIFIED_ERROR_ERROR)
 
             try:
                 return await asyncio.wait_for(asyncio.shield(pending), timeout=window)
@@ -363,6 +387,8 @@ class BLEMixin:
                 try:
                     await self.device.start_scanning(
                         legacy=True,
+                        scan_interval=config.ble_scan_interval_ms,
+                        scan_window=config.ble_scan_window_ms,
                         own_address_type=OwnAddressType.PUBLIC,
                         filter_duplicates=True,
                     )
@@ -429,6 +455,25 @@ class BLEMixin:
                 log.info(f"[BLE] {name} advertising from new address {addr_norm}")
                 return (dev, 'name')
 
+        return None
+
+    def _configured_rpa_for(self, addr: str):
+        """Configured device saved under an RPA that resolves to `addr`, or None."""
+        resolver = self.device.address_resolver
+        if not resolver or addr not in self._keystore_addresses:
+            return None
+        if any(normalize_addr(d.address) == addr for d in self.ble_devices):
+            return None
+        for dev in self.ble_devices:
+            if dev.address == '*':
+                continue
+            rpa = Address(dev.address, Address.RANDOM_DEVICE_ADDRESS)
+            if not rpa.is_resolvable:
+                continue
+            resolved = resolver.resolve(rpa)
+            if resolved and normalize_addr(str(resolved)) == addr:
+                log.info(f"[BLE] Resolved {dev.address} to bonded device {self._format_device(addr)}")
+                return dev
         return None
 
     def _save_rotated_address(self, dev, new_addr: str):
