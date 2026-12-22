@@ -82,6 +82,9 @@ DEFAULT_MAILBOX_DIR = '/mnt/us/koreader/settings/caixa-postal'
 ACHAR_PAUSA_PATH = '/tmp/achar_pausa'
 ACHAR_SH_PATH = '/mnt/us/koreader/plugins/achar.koplugin/achar.sh'
 MAX_FRAME_BYTES = 16 * 1024 * 1024
+# Below this a frame is gone before the link finishes speeding up.
+LINK_WAIT_MIN_BYTES = 1024
+EXIT_ARM_EXPIRED = 3
 
 
 def next_sync_counter(
@@ -589,11 +592,26 @@ async def _collect_host_caps(device) -> dict:
 
 
 async def _optimize_le_link(conn, stats: dict, conn_interval_max: float = 7.5) -> None:
-    """Best-effort DLE (tx_time=2120 us), LE 2M PHY, and short conn interval.
+    """Best-effort short conn interval, DLE (tx_time=2120 us) and LE 2M PHY.
+
+    The interval goes first: every link procedure takes a few connection events,
+    so the other two finish sooner on the short one.
 
     On Kindle PW6 (MediaTek Bellatrix4), max_tx_time otherwise stays stuck at
     328 us (27-octet LL PDUs), throttling Kindle->peer TX to ~0.8 KB/s.
     """
+    upd = getattr(conn, 'update_parameters', None)
+    if callable(upd):
+        try:
+            iv_max = max(7.5, float(conn_interval_max))
+            stats['conn_interval_req'] = [7.5, iv_max]
+            await asyncio.wait_for(
+                upd(7.5, iv_max, 0, 5000.0, use_l2cap=True), timeout=1.5
+            )
+            stats['conn_param_req'] = 'ok'
+        except Exception as e:
+            stats['conn_param_req'] = errstr(e)
+
     set_dl = getattr(conn, 'set_data_length', None)
     if callable(set_dl):
         try:
@@ -611,18 +629,6 @@ async def _optimize_le_link(conn, stats: dict, conn_interval_max: float = 7.5) -
             stats['phy_set'] = 'ok'
         except Exception as e:
             stats['phy_set'] = errstr(e)
-
-    upd = getattr(conn, 'update_parameters', None)
-    if callable(upd):
-        try:
-            iv_max = max(7.5, float(conn_interval_max))
-            stats['conn_interval_req'] = [7.5, iv_max]
-            await asyncio.wait_for(
-                upd(7.5, iv_max, 0, 5000.0, use_l2cap=True), timeout=1.5
-            )
-            stats['conn_param_req'] = 'ok'
-        except Exception as e:
-            stats['conn_param_req'] = errstr(e)
 
 
 async def _write_chunked(
@@ -754,6 +760,7 @@ async def _handle_sync_session(
             return ret
 
         host.send_hci_packet = _wrapped_send_hci
+    link_task = None
     try:
         # Attach sink immediately so early peer SDUs (e.g. HELLO) arriving
         # during encryption or DLE/PHY/interval negotiation are buffered.
@@ -770,7 +777,9 @@ async def _handle_sync_session(
         stats['encrypted'] = bool(getattr(conn, 'is_encrypted', False))
         stats['optimize_link'] = bool(optimize_link)
         if optimize_link:
-            await _optimize_le_link(conn, stats, conn_interval_max=conn_interval_max)
+            # The small frames go ahead meanwhile, only a large one waits for it.
+            link_task = asyncio.create_task(
+                _optimize_le_link(conn, stats, conn_interval_max=conn_interval_max))
 
         # 1. Authenticated HELLO exchange
         t_hs0 = time.monotonic()
@@ -832,6 +841,8 @@ async def _handle_sync_session(
         else:
             tx_payload = os.urandom(max(0, int(test_kb)) * 1024)
             tx_frame = encode_frame(key, peer_nonce, FRAME_TYPE_TEST, tx_payload)
+        if link_task is not None and len(tx_payload) >= LINK_WAIT_MIN_BYTES:
+            await asyncio.wait([link_task], timeout=1.0)
         stats['tx_bytes'] = len(tx_payload)
         stats['tx_sha256'] = hashlib.sha256(tx_payload).hexdigest()
 
@@ -874,6 +885,8 @@ async def _handle_sync_session(
         stats['total_transfer_ms'] = round((t_end - t_hs0) * 1000, 1)
         stats['ok'] = True
     finally:
+        if link_task is not None:
+            link_task.cancel()
         if host is not None and orig_send_hci is not None:
             host.send_hci_packet = orig_send_hci
         if host is not None and orig_nocp is not None:
@@ -1118,6 +1131,48 @@ async def run_on_device(
     return stats
 
 
+async def wait_trigger(path: str, timeout: float, stop_event: asyncio.Event) -> bool:
+    """Wait for a write on the FIFO at path. False on timeout or stop.
+
+    The FIFO only exists while someone is listening, so a caller can test for it
+    before writing. O_RDWR keeps a writer from blocking and from sending EOF.
+    """
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    os.mkfifo(path, 0o600)
+    fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+    loop = asyncio.get_running_loop()
+    fired = asyncio.Event()
+    loop.add_reader(fd, fired.set)
+    waiters = [asyncio.create_task(fired.wait()), asyncio.create_task(stop_event.wait())]
+    try:
+        await asyncio.wait(waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        return fired.is_set() and not stop_event.is_set()
+    finally:
+        for w in waiters:
+            w.cancel()
+        loop.remove_reader(fd)
+        os.close(fd)
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+
+def write_stats(path: str, stats: dict) -> None:
+    """Publish the result in one step: readers poll for the file."""
+    try:
+        os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+        tmp = f'{path}.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(json.dumps(stats, sort_keys=True) + '\n')
+        os.replace(tmp, path)
+    except OSError as e:
+        log.warning(f'[SyncBLE] Could not write stats JSON: {e}')
+
+
 def _start_suspend_watcher(loop: asyncio.AbstractEventLoop, stop_event: asyncio.Event):
     """Watch powerd readyToSuspend so /dev/stpbt is never held across sleep."""
     holder = {'proc': None, 'stopped': False}
@@ -1180,8 +1235,14 @@ async def run_sync_once(
     conn_interval_max: float = 7.5,
     mailbox: bool = False,
     mailbox_dir: str = DEFAULT_MAILBOX_DIR,
+    arm_path: Optional[str] = None,
+    arm_timeout: float = 60.0,
 ) -> int:
-    """Standalone one-shot mode: cooperatively pause achar.sh, open /dev/stpbt, run one sync window, release radio."""
+    """Standalone one-shot mode: cooperatively pause achar.sh, open /dev/stpbt, run one sync window, release radio.
+
+    With arm_path, stop short of advertising until something writes to that
+    FIFO, and leave quietly after arm_timeout if nothing does.
+    """
     if process_start_t is None:
         process_start_t = time.monotonic()
 
@@ -1221,6 +1282,8 @@ async def run_sync_once(
     stop_watcher = _start_suspend_watcher(loop, stop_event)
     transport = None
     created_pausa = False
+    published = False
+    triggered = arm_path is None
     stats = {'ok': False, 'error': 'init_failed', 'mode': mode, 'timestamp': int(time.time())}
     try:
         acquired, created_pausa = acquire_achar_pause()
@@ -1252,6 +1315,12 @@ async def run_sync_once(
             transport, device = await create_bumble_device(
                 config.transport, configure=configure
             )
+            if arm_path:
+                log.info(f'[SyncBLE] Armed on {arm_path} for {arm_timeout:.0f}s')
+                triggered = await wait_trigger(arm_path, arm_timeout, stop_event)
+                if not triggered:
+                    return EXIT_ARM_EXPIRED
+                process_start_t = time.monotonic()
             stats = await run_on_device(
                 device,
                 key_path=key_path,
@@ -1271,6 +1340,10 @@ async def run_sync_once(
                 mailbox=mailbox,
                 mailbox_dir=mailbox_dir,
             )
+            stats['window_ms'] = round((time.monotonic() - process_start_t) * 1000, 1)
+            if stats_json_path:
+                write_stats(stats_json_path, stats)
+                published = True
     except Exception as e:
         stats['error'] = errstr(e)
         stats.update(read_memory_kb())
@@ -1295,13 +1368,8 @@ async def run_sync_once(
             except Exception:
                 pass
 
-    payload = json.dumps(stats, sort_keys=True)
-    if stats_json_path:
-        try:
-            os.makedirs(os.path.dirname(stats_json_path) or '.', exist_ok=True)
-            with open(stats_json_path, 'w', encoding='utf-8') as f:
-                f.write(payload + '\n')
-        except OSError as e:
-            log.warning(f'[SyncBLE] Could not write stats JSON: {e}')
-    print(payload, flush=True)
+    # Nobody is reading a result before the trigger.
+    if stats_json_path and triggered and not published:
+        write_stats(stats_json_path, stats)
+    print(json.dumps(stats, sort_keys=True), flush=True)
     return 0 if stats.get('ok') else 1

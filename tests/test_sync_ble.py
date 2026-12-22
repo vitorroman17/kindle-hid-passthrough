@@ -390,9 +390,9 @@ def test_optimize_le_link_best_effort():
     stats = {}
     asyncio.run(sync_ble._optimize_le_link(FakeConn(), stats))
     assert calls == [
+        ('upd', 7.5, 7.5, 0, 5000.0, True),
         ('dle', 251, 2120),
         ('phy', [2], [2]),
-        ('upd', 7.5, 7.5, 0, 5000.0, True),
     ]
     assert stats['dle_set'] == 'ok'
     assert 'unsupported' in stats['phy_set']
@@ -611,3 +611,39 @@ def test_real_daemon_imports():
     res = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
 
+
+
+def _armed(tmp_path, act, timeout=2.0):
+    """Run wait_trigger while act(fifo, stop) plays the other side."""
+    import asyncio
+
+    fifo = str(tmp_path / 'arm')
+
+    async def run():
+        stop = asyncio.Event()
+        task = asyncio.create_task(sync_ble.wait_trigger(fifo, timeout, stop))
+        await asyncio.sleep(0.05)
+        assert os.path.exists(fifo)
+        act(fifo, stop)
+        return await task
+
+    fired = asyncio.run(run())
+    assert not os.path.exists(fifo)
+    return fired
+
+
+def test_trigger_fires_on_a_write(tmp_path):
+    def write(fifo, _stop):
+        with open(fifo, 'w', encoding='utf-8') as f:
+            f.write('go\n')
+    assert _armed(tmp_path, write) is True
+
+
+def test_trigger_gives_up_on_timeout_and_on_suspend(tmp_path):
+    assert _armed(tmp_path, lambda *_: None, timeout=0.2) is False
+    assert _armed(tmp_path, lambda _fifo, stop: stop.set()) is False
+
+
+def test_trigger_replaces_a_stale_fifo(tmp_path):
+    os.mkfifo(tmp_path / 'arm')
+    test_trigger_fires_on_a_write(tmp_path)

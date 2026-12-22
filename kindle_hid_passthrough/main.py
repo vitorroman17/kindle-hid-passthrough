@@ -235,6 +235,10 @@ def main():
     parser.add_argument('--sync-mailbox-dir', type=str,
                         default='/mnt/us/koreader/settings/caixa-postal',
                         help='Base mailbox directory containing saida/ and entrada/')
+    parser.add_argument('--sync-arm', type=str, default=None, metavar='FIFO',
+                        help='Open the radio and wait for a write on this FIFO before the window')
+    parser.add_argument('--sync-arm-timeout', type=float, default=60.0,
+                        help='Leave after this many seconds armed without a trigger')
     parser.add_argument('--sync-debug-log', type=str, default=None,
                         help='Optional path to write bumble.host DEBUG log during sync-once')
 
@@ -289,6 +293,8 @@ def main():
             conn_interval_max=args.sync_conn_interval_max,
             mailbox=args.sync_mailbox,
             mailbox_dir=args.sync_mailbox_dir,
+            arm_path=args.sync_arm,
+            arm_timeout=args.sync_arm_timeout,
         ))
         sys.exit(rc)
 
