@@ -19,6 +19,7 @@ immediately on powerd readyToSuspend, and releases the radio on exit.
 """
 
 import asyncio
+import errno
 import hashlib
 import hmac
 import json
@@ -29,7 +30,7 @@ import struct
 import subprocess
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from bumble.core import BT_LE_TRANSPORT
 from bumble.device import AdvertisingType
@@ -932,8 +933,13 @@ async def run_on_device(
     conn_interval_max: float = 7.5,
     mailbox: bool = False,
     mailbox_dir: str = DEFAULT_MAILBOX_DIR,
+    on_exchanged: Optional[Callable[[dict], None]] = None,
 ) -> dict:
-    """Advertise sync beacon, accept one L2CAP CoC session, exchange test_kb or mailbox."""
+    """Advertise sync beacon, accept one L2CAP CoC session, exchange test_kb or mailbox.
+
+    on_exchanged gets the stats of a good exchange before the link is torn down,
+    which can take seconds when the peer is already gone.
+    """
     if mode not in ('secure', 'insecure'):
         raise ValueError(f'invalid sync mode: {mode}')
     key = load_key(key_path)
@@ -1017,6 +1023,8 @@ async def run_on_device(
                 f'({stats["rx_kbps"]} KB/s) tx={stats["tx_bytes"]}B '
                 f'({stats["tx_kbps"]} KB/s) encrypted={stats["encrypted"]}'
             )
+            if on_exchanged is not None:
+                on_exchanged(stats)
         except asyncio.CancelledError:
             stats['error'] = 'cancelled'
             raise
@@ -1159,6 +1167,27 @@ async def wait_trigger(path: str, timeout: float, stop_event: asyncio.Event) -> 
             os.unlink(path)
         except FileNotFoundError:
             pass
+
+
+async def open_radio(configure, wait_s: float = 6.0):
+    """create_bumble_device, retrying while achar.sh lets go of the radio.
+
+    One that was already starting when the pause appeared still opens the device
+    once, notices the pause within 2 s and leaves. It switches the chip's
+    Bluetooth off right after closing, hence the settle time.
+    """
+    import bt_mtk
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            return await create_bumble_device(config.transport, configure=configure)
+        except OSError as e:
+            if e.errno != errno.EBUSY or time.monotonic() >= deadline:
+                raise
+            log.info('[SyncBLE] Radio taken in the meantime, waiting for it')
+            while bt_mtk._find_holders('/dev/stpbt') and time.monotonic() < deadline:
+                await asyncio.sleep(0.2)
+            await asyncio.sleep(0.5)
 
 
 def write_stats(path: str, stats: dict) -> None:
@@ -1312,15 +1341,21 @@ async def run_sync_once(
                     device.disable_address_resolution_offload = True
 
             prepare_bt()
-            transport, device = await create_bumble_device(
-                config.transport, configure=configure
-            )
+            transport, device = await open_radio(configure)
             if arm_path:
                 log.info(f'[SyncBLE] Armed on {arm_path} for {arm_timeout:.0f}s')
                 triggered = await wait_trigger(arm_path, arm_timeout, stop_event)
                 if not triggered:
                     return EXIT_ARM_EXPIRED
                 process_start_t = time.monotonic()
+
+            def publish(result):
+                nonlocal published
+                result['window_ms'] = round((time.monotonic() - process_start_t) * 1000, 1)
+                if stats_json_path:
+                    write_stats(stats_json_path, result)
+                    published = True
+
             stats = await run_on_device(
                 device,
                 key_path=key_path,
@@ -1339,11 +1374,8 @@ async def run_sync_once(
                 conn_interval_max=conn_interval_max,
                 mailbox=mailbox,
                 mailbox_dir=mailbox_dir,
+                on_exchanged=publish,
             )
-            stats['window_ms'] = round((time.monotonic() - process_start_t) * 1000, 1)
-            if stats_json_path:
-                write_stats(stats_json_path, stats)
-                published = True
     except Exception as e:
         stats['error'] = errstr(e)
         stats.update(read_memory_kb())

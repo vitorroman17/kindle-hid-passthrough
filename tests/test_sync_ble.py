@@ -647,3 +647,33 @@ def test_trigger_gives_up_on_timeout_and_on_suspend(tmp_path):
 def test_trigger_replaces_a_stale_fifo(tmp_path):
     os.mkfifo(tmp_path / 'arm')
     test_trigger_fires_on_a_write(tmp_path)
+
+
+def test_open_radio_waits_only_for_a_busy_device():
+    import asyncio
+    import errno
+
+    tries = []
+
+    async def busy_twice(_spec, configure=None):
+        tries.append(configure)
+        if len(tries) < 3:
+            raise OSError(errno.EBUSY, 'busy')
+        return 'transport', 'device'
+
+    async def missing(_spec, configure=None):
+        raise OSError(errno.ENOENT, 'missing')
+
+    async def no_wait(_s):
+        pass
+
+    with mock.patch.object(sync_ble.asyncio, 'sleep', no_wait):
+        with mock.patch.object(sync_ble, 'create_bumble_device', busy_twice):
+            assert asyncio.run(sync_ble.open_radio(None)) == ('transport', 'device')
+        assert len(tries) == 3
+        with mock.patch.object(sync_ble, 'create_bumble_device', missing), \
+                pytest.raises(OSError):
+            asyncio.run(sync_ble.open_radio(None))
+        with mock.patch.object(sync_ble, 'create_bumble_device', side_effect=OSError(errno.EBUSY, 'busy')), \
+                pytest.raises(OSError):
+            asyncio.run(sync_ble.open_radio(None, wait_s=0))
