@@ -243,6 +243,8 @@ def main():
                         help='Serve an HTTP proxy on 127.0.0.1 through the phone, over BLE')
     parser.add_argument('--bridge-idle', type=float, default=30.0,
                         help='Leave after this many seconds without a connection')
+    parser.add_argument('--bridge-state', type=str, default=None, metavar='FILE',
+                        help='File that holds our pid while the phone is linked')
     parser.add_argument('--sync-debug-log', type=str, default=None,
                         help='Optional path to write bumble.host DEBUG log during sync-once')
 
@@ -282,7 +284,8 @@ def main():
         sys.exit(asyncio.run(run_bridge(
             args.sync_key,
             os.path.join(os.path.dirname(args.sync_counter_file), 'ble_bridge_counter'),
-            idle=args.bridge_idle)))
+            idle=args.bridge_idle,
+            state_file=args.bridge_state)))
 
     if args.sync_once:
         from sync_ble import run_sync_once

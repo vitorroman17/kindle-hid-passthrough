@@ -207,9 +207,10 @@ class Stream:
 class Bridge:
     """The local proxy port, and whatever link currently serves it."""
 
-    def __init__(self, link_timeout: float = 15.0, port: int = PORT):
+    def __init__(self, link_timeout: float = 8.0, port: int = PORT, state_file: str = None):
         self.link_timeout = link_timeout
         self.port = port
+        self.state_file = state_file
         self.link = None
         self.streams = {}
         self.wanted = asyncio.Event()     # someone needs the link
@@ -228,6 +229,18 @@ class Bridge:
             self._server = None
         self._drop_streams()
 
+    def _show_state(self, up: bool):
+        """state_file holds our pid for as long as the phone is linked."""
+        if not self.state_file:
+            return
+        if up:
+            tmp = f'{self.state_file}.tmp'
+            with open(tmp, 'w', encoding='ascii') as f:
+                f.write(f'{os.getpid()}\n')
+            os.replace(tmp, self.state_file)
+        elif os.path.exists(self.state_file):
+            os.unlink(self.state_file)
+
     @property
     def idle_for(self) -> float:
         return 0.0 if self.streams else time.monotonic() - self.last_used
@@ -236,12 +249,15 @@ class Bridge:
         """Carry frames until the link breaks. The caller did the handshake."""
         self.link = link
         self.linked.set()
+        self._show_state(True)
         try:
             while True:
                 await self._dispatch(*await link.receive())
         finally:
+            self._show_state(False)
             self.link = None
             self.linked.clear()
+            self.last_used = time.monotonic()
             self._drop_streams()
 
     def _drop_streams(self):
@@ -373,7 +389,10 @@ class ChannelPipe:
 
 async def serve_on_device(device, bridge: Bridge, key: bytes, counter_file: str,
                           stop_event: asyncio.Event, idle: float = 30.0) -> str:
-    """Advertise when a client wants the link, serve it, and return why it ended."""
+    """Link the phone right away and again whenever a client needs it.
+
+    Returns why it ended: 'idle', 'stopped' or 'no phone'.
+    """
     from bumble.core import BT_LE_TRANSPORT
     from bumble.device import AdvertisingType
     from bumble.hci import OwnAddressType, Role
@@ -425,10 +444,8 @@ async def serve_on_device(device, bridge: Bridge, key: bytes, counter_file: str,
             try:
                 pipe = await asyncio.wait_for(pipes.get(), bridge.link_timeout)
             except asyncio.TimeoutError:
-                await device.stop_advertising()
-                bridge.wanted.clear()
                 log.warning('[Bridge] No phone answered')
-                continue
+                return
             log.info(f'[Bridge] Channel open after {(time.monotonic() - t0) * 1000:.0f} ms')
             try:
                 await session(pipe)
@@ -443,7 +460,8 @@ async def serve_on_device(device, bridge: Bridge, key: bytes, counter_file: str,
             await asyncio.sleep(1.0)
 
     device.on('connection', on_connection)
-    tasks = {asyncio.create_task(serve()): 'error', asyncio.create_task(watch_idle()): 'idle',
+    bridge.wanted.set()
+    tasks = {asyncio.create_task(serve()): 'no phone', asyncio.create_task(watch_idle()): 'idle',
              asyncio.create_task(stop_event.wait()): 'stopped'}
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -466,7 +484,8 @@ async def serve_on_device(device, bridge: Bridge, key: bytes, counter_file: str,
                     log.debug(f'[Bridge] disconnect: {errstr(e)}')
 
 
-async def run_bridge(key_path: str, counter_file: str, idle: float = 30.0, port: int = PORT) -> int:
+async def run_bridge(key_path: str, counter_file: str, idle: float = 30.0, port: int = PORT,
+                     state_file: str = None) -> int:
     """Standalone mode: take the radio, serve until idle, suspended or signalled."""
     import signal
 
@@ -482,7 +501,7 @@ async def run_bridge(key_path: str, counter_file: str, idle: float = 30.0, port:
     stop_watcher = sync_ble._start_suspend_watcher(loop, stop_event)
     transport = None
     paused = False
-    bridge = Bridge(port=port)
+    bridge = Bridge(port=port, state_file=state_file)
     try:
         acquired, paused = sync_ble.acquire_achar_pause()
         if not acquired:
